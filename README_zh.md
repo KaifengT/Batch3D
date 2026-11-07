@@ -23,6 +23,14 @@ pip install -r requirements.txt
 1. 点击“打开远程文件夹”按钮，输入服务器的IP地址、用户名和密码等信息。
 2. Batch3D 将连接到服务器并下载文件以供查看。
 
+首次成功连接 SSH/SFTP 后，程序自动加密保存密码。下次选择相同的服务器、端口和用户名，留空密码框并点击「Connect Server」即可连接。输入新密码时，只有连接成功才会替换已保存的密码；「Forget Password」只删除当前账号的已存密码。保存的密码失效时会提示重新输入，网络中断不会删除密码。
+
+密码通过 `cryptography` 的 Fernet 加密，程序自动生成独立随机密钥，不调用系统凭据管理器，也不需要手动生成 SSH 密钥。密钥 `ssh.key` 保存在程序根目录（源码运行时与 `Batch3D.py` 同目录，编译后与可执行文件同目录），不受启动时工作目录影响。密码密文 `ssh-passwords.enc` 和服务器公钥 `known_hosts` 保存在用户主目录的 `~/.batch3d/`。若旧的 `~/.batch3d/ssh.key` 存在，首次读取时自动复制到程序根目录，保留旧副本且不覆盖根目录已有密钥。普通 `ssh.config` 不保存密码。Windows 下 `~` 通常是 `C:\Users\你的用户名`；macOS/Linux 下是用户主目录。
+
+首次成功的手动密码连接会信任并保存服务器身份；后续连接在发送密码前校验身份。服务器公钥变化会阻止连接，请先向管理员核实，再更新 `~/.batch3d/known_hosts` 或 SSH 的 `known_hosts`。不要随意删除身份记录后重新信任。
+
+此方案用于避免配置文件直接暴露密码，无法防止同时取得密钥和密文的人解密。不要把这些文件提交到仓库或随安装包分发；POSIX 系统中新建目录/文件使用 0700/0600 权限。密钥丢失时需将原 `ssh.key` 恢复到程序根目录；若决定清空所有已存密码，可删除 `~/.batch3d/ssh-passwords.enc` 后重新连接。程序遇到密钥丢失或密文损坏不会自动覆盖原文件。
+
 ## 如何保存需要查看的数据
 ### 文件格式与组织
 Batch3D 支持以下文件格式：`.pkl`, `.npy`, `.npz`, `.ply`, `.obj`, `.stl`等。
@@ -70,10 +78,72 @@ with open("test.pkl", 'wb') as f:
 
 
 其他类型的数据暂不支持。
+#### 嵌套分组
+
+`.pkl`、`.npy`、`.npz` 和 `b3d` API 均支持平铺字典与任意层级的嵌套字典。可以把相关对象放入同一组，不同组内允许使用相同的对象名：
+
+```python
+import pickle
+import numpy as np
+
+rng = np.random.default_rng(12)
+points1 = rng.random((100, 3), dtype=np.float32)
+points2 = rng.random((100, 3), dtype=np.float32) + [2, 0, 0]
+vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+faces = np.array([[0, 1, 2]], dtype=np.int32)
+scene = {
+    'group1': {'pcd1': points1, 'pcd2': points2},
+    'group2': {
+        'mesh1': {'vertex': vertices, 'face': faces},
+        'nested': {'pcd1': points1 + [0, 0, 2]},
+    },
+    'metadata': {'description': '仅作说明，不参与显示'},
+    'empty_group': {},
+}
+with open('nested_groups.pkl', 'wb') as stream:
+    pickle.dump(scene, stream)
+
+# 也可保存为：np.save('nested_groups.npy', scene)
+#             np.savez('nested_groups.npz', **scene)
+```
+
+字典按以下规则识别：
+
+- 同时包含精确键名 `vertex` 和 `face` 时，整个字典识别为一个 mesh。mesh 格式不变，`v` / `f` 不是别名，顶点和面数组也不会成为单独的树节点。
+- 相机字典保留原有格式：其自身名称包含 `camera`，并提供内参字段。名为 `cameras`、但没有内参字段的字典仍作为组递归处理。
+- 其他字典按组递归处理，缺少 `vertex` 或 `face` 不会触发 mesh 缺键警告。其中可显示的子对象仍会加载，空组和无意义内容会被静默忽略。
+
+对象面板以可展开的树显示分组。点击组的眼睛按钮会覆盖所有后代的显隐状态；之后可以单独切换成员，父组会用橙色小圆点表示混合可见状态。再次显示整组时，之前单独隐藏的成员也会显示。`line`、`bbox`、颜色后缀及尺寸后缀只根据叶节点自身的键名识别，组名不会影响成员。
+
+在 Batch3D 内运行的脚本中，使用原始字典键组成的 tuple 定位嵌套对象或子组：
+
+```python
+from b3d import b3d
+
+b3d.updateObj(scene)
+b3d.setObjectProps('group1', {'isShow': False})
+b3d.setObjectProps(('group1', 'pcd1'), {'isShow': True})
+b3d.setObjectProps('group1', {'isShow': True})
+b3d.setObjectProps(('group2', 'nested'), {'isShow': False})
+b3d.setObjTransform(('group2', 'mesh1'), np.eye(4, dtype=np.float32))
+```
+
+`b3d.add` / `addObj` 按顶层键合并：传入 `{'group1': new_group}` 会替换整个 `group1`，旧组中未包含在 `new_group` 的成员也会移除。若要保留其他成员，应复制原组并提交完整的修改后分组。`updateObj` 替换整个场景；`b3d.rm('group1')` 删除顶层组及其所有后代。`rm` 不接受用于删除嵌套成员的 tuple 路径。
+
+参见 [嵌套分组演示脚本](example/example_12_nested_groups.py)，可直接在 Batch3D 内打开运行，也可在仓库根目录生成文件、校验和执行回归检查：
+
+```powershell
+.\b3d2\Scripts\python.exe example/example_12_nested_groups.py --save example/nested_groups.pkl
+.\b3d2\Scripts\python.exe skill/batch3d/scripts/validate_batch3d_input.py example/nested_groups.pkl
+.\b3d2\Scripts\python.exe -m unittest discover -s example -p test_nested_groups.py -v
+```
+
+使用其他环境时，将 `.\b3d2\Scripts\python.exe` 替换为对应的 Python 解释器即可。
+
 #### 批次处理
 对于 `.pkl`, `.npy`, `.npz` 文件，高维数据将被识别为批次数据，可进行切片分别显示。当切片选项设置为-1时，Batch3D 会将高维数据进行合并显示。若切片选项为其他值，Batch3D 将按第一个维度进行切片显示，其余维度合并显示。
 
-注意！如果需要切片顺序与保存group时的顺序一致，应在写入HDF5文件时加入`track_order=True`。
+切片会递归处理嵌套组中的数组叶节点，并保留分组结构。若某个非空数组的批次数较少，超出其范围时显示该数组的最后一批。mesh 和相机字典作为完整对象保留，不会单独切片其内部数组。
 
 #### 颜色指定
 对于 `.pkl`, `.npy`, `.npz`文件，可以通过在键名后添加 `'#HHHHHH'` 或 `'#HHHHHHHH'` 的16进制颜色代码来指定点云、线条、包围框的颜色。若未指定，系统将自动分配颜色。
@@ -81,7 +151,7 @@ with open("test.pkl", 'wb') as f:
 
 ### 用户自定义相机参数与图片投影
 
-可以在 `.pkl`、`.npy`、`.npz` 字典中保存相机标定参数。只要字典 key 中包含 `camera`，Batch3D 会将其识别为相机配置。相机配置支持以下字段：
+可以在 `.pkl`、`.npy`、`.npz` 的任意分组层级中保存相机标定参数。相机字典自身的 key 需包含 `camera`，且提供 `intrinsic` / `intrinsics` 内参字段。相机配置支持以下字段：
 
 - `intrinsic`：必填，形状为 `(3, 3)` 的相机内参矩阵 `K`。
 - `extrinsic`：可选，形状为 `(4, 4)` 的 OpenGL 风格 world-to-camera 外参矩阵。相机局部坐标系沿 `-Z` 方向观察。

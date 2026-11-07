@@ -60,6 +60,17 @@ class ValidationResult:
         self.warnings.append(Issue("WARNING", key, reason))
 
 
+def unwrap_numpy_dict(value: Any) -> Any:
+    """Restore dictionaries wrapped by np.save/np.savez as scalar arrays."""
+    if isinstance(value, np.ndarray) and value.shape == () and value.dtype == object:
+        item = value.item()
+        if isinstance(item, dict):
+            return {key: unwrap_numpy_dict(child) for key, child in item.items()}
+    if isinstance(value, dict):
+        return {key: unwrap_numpy_dict(child) for key, child in value.items()}
+    return value
+
+
 def load_batch3d_file(path: Path) -> dict[Any, Any]:
     ext = path.suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -71,19 +82,19 @@ def load_batch3d_file(path: Path) -> dict[Any, Any]:
         install_numpy_pickle_aliases()
         with path.open("rb") as f:
             obj = pickle.load(f)
-    elif ext == ".npz":
-        with np.load(path, allow_pickle=True) as obj:
-            obj = {key: obj[key] for key in obj.files}
     else:
         obj = np.load(path, allow_pickle=True)
-        if isinstance(obj, dict):
-            pass
-        elif isinstance(obj, np.lib.npyio.NpzFile):
-            obj = dict(obj)
-        elif isinstance(obj, np.ndarray):
-            obj = {"numpy file": obj}
+        if isinstance(obj, np.lib.npyio.NpzFile):
+            archive = obj
+            try:
+                obj = {key: unwrap_numpy_dict(obj[key]) for key in obj.files}
+            finally:
+                # Keep the archive reference while constructing the scene.
+                archive.close()
         else:
-            raise ValueError(f"unknown numpy file type: {type(obj).__name__}")
+            obj = unwrap_numpy_dict(obj)
+            if isinstance(obj, np.ndarray):
+                obj = {"numpy file": obj}
 
     if not isinstance(obj, dict):
         raise ValueError(f"top-level object must be a dict, got {type(obj).__name__}")
@@ -143,9 +154,12 @@ def validate_numeric_array(
     return True
 
 
-def validate_array_key_suffixes(key: str, result: ValidationResult) -> None:
-    if "#" in key:
-        hex_part = key.split("#", 2)[1].split("_", 2)[0]
+def validate_array_key_suffixes(
+    key: str, result: ValidationResult, *, name: str | None = None
+) -> None:
+    name = key if name is None else name
+    if "#" in name:
+        hex_part = name.split("#", 2)[1].split("_", 2)[0]
         if len(hex_part) in (6, 8):
             try:
                 int(hex_part, 16)
@@ -160,8 +174,8 @@ def validate_array_key_suffixes(key: str, result: ValidationResult) -> None:
                 f"color suffix '#{hex_part}' is ignored because it is not #RRGGBB or #RRGGBBAA",
             )
 
-    if "&" in key:
-        size_part = key.split("&", 2)[1]
+    if "&" in name:
+        size_part = name.split("&", 2)[1]
         try:
             float(size_part)
         except ValueError:
@@ -171,12 +185,15 @@ def validate_array_key_suffixes(key: str, result: ValidationResult) -> None:
             )
 
 
-def validate_array(key: str, value: Any, result: ValidationResult) -> None:
+def validate_array(
+    key: str, value: Any, result: ValidationResult, *, name: str | None = None
+) -> None:
     result.checked_keys += 1
     arr = np.asarray(value)
     shape = arr.shape
 
-    validate_array_key_suffixes(key, result)
+    name = key if name is None else name
+    validate_array_key_suffixes(key, result, name=name)
     numeric_ok = validate_numeric_array(key, arr, result)
 
     is_line_shape = len(shape) >= 2 and shape[-2] == 2 and shape[-1] in ARRAY_TAIL_DIMS
@@ -184,10 +201,10 @@ def validate_array(key: str, value: Any, result: ValidationResult) -> None:
     is_axis_shape = len(shape) >= 2 and shape[-2] == 4 and shape[-1] == 4
     is_point_shape = len(shape) >= 2 and shape[-1] in ARRAY_TAIL_DIMS
 
-    has_line = "line" in key
-    has_bbox = "bbox" in key
-    has_line_casefold = "line" in key.lower()
-    has_bbox_casefold = "bbox" in key.lower()
+    has_line = "line" in name
+    has_bbox = "bbox" in name
+    has_line_casefold = "line" in name.lower()
+    has_bbox_casefold = "bbox" in name.lower()
 
     if is_line_shape and not has_line:
         if has_line_casefold:
@@ -466,21 +483,32 @@ def validate_trimesh_value(key: str, value: Any, result: ValidationResult) -> No
 
 def validate_object(data: dict[Any, Any]) -> ValidationResult:
     result = ValidationResult(errors=[], warnings=[])
-    for raw_key, value in data.items():
-        key = str(raw_key)
 
-        if isinstance(value, dict):
-            if "camera" in key.lower():
-                validate_camera_dict(key, value, result)
+    def walk(mapping: dict[Any, Any], prefix: tuple[str, ...], ancestors: set[int]) -> None:
+        for raw_key, value in mapping.items():
+            name = str(raw_key)
+            path = prefix + (name.replace("~", "~0").replace("/", "~1"),)
+            key = "/".join(path)
+            if isinstance(value, dict):
+                if "vertex" in value and "face" in value:
+                    validate_mesh_dict(key, value, result)
+                elif "camera" in name.lower() and any(
+                    match_camera_key(child) == "intrinsic" for child in value
+                ):
+                    validate_camera_dict(key, value, result)
+                elif not value or id(value) in ancestors:
+                    result.ignored_keys += 1
+                else:
+                    walk(value, path, ancestors | {id(value)})
+            elif is_trimesh_value(value):
+                validate_trimesh_value(key, value, result)
+            elif hasattr(value, "shape"):
+                # Display rules come from the leaf name, not its parent groups.
+                validate_array(key, value, result, name=name)
             else:
-                validate_mesh_dict(key, value, result)
-        elif is_trimesh_value(value):
-            validate_trimesh_value(key, value, result)
-        elif hasattr(value, "shape"):
-            validate_array(key, value, result)
-        else:
-            result.ignored_keys += 1
+                result.ignored_keys += 1
 
+    walk(data, (), {id(data)})
     return result
 
 

@@ -172,3 +172,7 @@ run_venv.bat
 *.dist/
 b3d*/
 .DS_Store
+# Local SSH credentials (never commit these if copied into the workspace)
+.batch3d/
+ssh.key
+ssh-passwords.enc

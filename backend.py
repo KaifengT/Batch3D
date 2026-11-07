@@ -9,7 +9,9 @@ import datetime
 import io
 import trimesh
 import shutil
+import threading
 from tools.checkRelease import checkReleaseonGithub
+from tools.sshCredentials import PasswordStoreError, SSHPasswordStore, normalize_endpoint
 
 def remove_left(s:str, sub:str):
     if s.startswith(sub):
@@ -50,47 +52,193 @@ class backendSFTP(QObject):
 
     started = Signal()
     finished = Signal()
+    connectionFinishedSignal = Signal()
+    credentialStatusSignal = Signal(dict)
+    shutdownFinished = Signal()
 
-    def __init__(self, parent = None, cacheDir='./cache') -> None:
+    def __init__(self, parent = None, cacheDir='./cache', passwordStore=None, ioTimeout=15) -> None:
         super().__init__(parent)
 
         self.quitFlag = False
         self.currentDir = '/'
         self.localCacheDir = cacheDir
+        self.passwordStore = passwordStore if passwordStore is not None else SSHPasswordStore()
         
-        self._downloadCancelFlag = False
+        self._downloadCancelEvent = threading.Event()
+        self._stopEvent = threading.Event()
+        self.ioTimeout = ioTimeout
+        self._lastProgressTime = 0.0
+
+    def requestStop(self):
+        # Called from the GUI; events do not wait for the worker or a file lock.
+        self._stopEvent.set()
+        self._downloadCancelEvent.set()
 
     def quitLoop(self):
-        self.quitFlag = True
-        
+        self.requestStop()
+
+    @Slot(str, dict)
+    def credentialsRequest(self, action, request):
+        if self._stopEvent.is_set():
+            return
+        response = dict(request)
+        response.update(action=action, saved=False, error='')
+        try:
+            endpoint = normalize_endpoint(request['host'], request['port'], request['username'])
+            if action == 'forget':
+                self.passwordStore.delete_password(*endpoint)
+            response['saved'] = self.passwordStore.has_password(*endpoint)
+        except (PasswordStoreError, ValueError) as error:
+            response['error'] = str(error)
+        self.credentialStatusSignal.emit(response)
+
+    @Slot()
+    def shutdown(self):
+        self.requestStop()
+        try:
+            client = getattr(self, 'sshClient', None)
+            transport = getattr(self, 'transport', None)
+            if client is not None:
+                client.close()
+            elif transport is not None:
+                transport.close()
+            sftp = getattr(self, 'sftp', None)
+            if sftp is not None:
+                sftp.close()
+        finally:
+            self.sshClient = self.transport = self.sftp = None
+            self.shutdownFinished.emit()
+
+    def _openSFTP(self, client):
+        # Channel.settimeout alone does not bound the subsystem acknowledgement.
+        expired = threading.Event()
+        completed = threading.Event()
+        guard = threading.Lock()
+        def timeout():
+            with guard:
+                if completed.is_set():
+                    return
+                expired.set()
+            client.close()
+        deadline = threading.Timer(self.ioTimeout, timeout)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            sftp = client.open_sftp()
+            sftp.get_channel().settimeout(self.ioTimeout)
+        except Exception:
+            if expired.is_set():
+                raise TimeoutError('SFTP setup timed out.') from None
+            raise
+        finally:
+            with guard:
+                completed.set()
+            deadline.cancel()
+        if expired.is_set():
+            sftp.close()
+            raise TimeoutError('SFTP setup timed out.')
+        return sftp
+
     def connectSFTP(self, host, port, username, passwd, dir='/'):
         import paramiko
-        # self.sftp = paramiko.SSHClient()
-        # self.sftp.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        # self.sftp.connect(host, port, username, passwd, timeout=5)
-        # self.sftp.get_transport().set_keepalive(30)
-        # self.sftp = self.sftp.open_sftp()
-        self.currentDir = dir
-        
-        self.transport = paramiko.Transport((host, int(port)))
-        self.transport.connect(username=username, password=passwd)
-        self.transport.set_keepalive(5)
-        self.sftp = paramiko.SFTPClient.from_transport(self.transport)
-        
 
-        self.infoSignal.emit('Server Connected', f'Remote Host:{host}', 'complete')
-
-        # print('connect to sftp server success')
+        client = None
+        using_saved_password = False
         try:
-            self.sftpListDir(dir, False)
-        except:
-            self.currentDir = '/'
-            self.sftpListDir('/', False)
-          
-        self.executeSignal.emit('serverConnected', {})  
-        
-        
+            self._checkDownloadCancel()
+            host, port, username = normalize_endpoint(host, port, username)
+            if not passwd:
+                passwd = self.passwordStore.load_password(host, port, username)
+                using_saved_password = bool(passwd)
+            if not passwd:
+                raise ValueError('Enter the SSH password for this server and username.')
+
+            client = paramiko.SSHClient()
+            client.load_system_host_keys()
+            known_hosts = self.passwordStore.known_hosts_path
+            if known_hosts.exists():
+                client.load_host_keys(str(known_hosts))
+
+            class RememberHostKey(paramiko.MissingHostKeyPolicy):
+                learned = False
+
+                def missing_host_key(policy, ssh_client, hostname, key):
+                    # A cached password must never be sent to an unknown server.
+                    if using_saved_password:
+                        raise paramiko.SSHException(
+                            'Server identity is not saved. Enter the password manually to trust this server again.')
+                    ssh_client.get_host_keys().add(hostname, key.get_name(), key)
+                    policy.learned = True
+
+            policy = RememberHostKey()
+            client.set_missing_host_key_policy(policy)
+            try:
+                client.connect(hostname=host, port=port, username=username, password=passwd,
+                               allow_agent=False, look_for_keys=False,
+                               timeout=10, banner_timeout=10, auth_timeout=15, channel_timeout=self.ioTimeout)
+                self._checkDownloadCancel()
+                sftp = self._openSFTP(client)
+            except paramiko.AuthenticationException:
+                if using_saved_password:
+                    try:
+                        self.passwordStore.delete_password(host, port, username)
+                    except PasswordStoreError:
+                        self.infoSignal.emit('Saved Password', 'Could not remove the expired password. Enter the current password manually.', 'warning')
+                    self.infoSignal.emit('Saved Password Rejected', 'Enter the current password and connect again.', 'warning')
+                raise
+            except paramiko.BadHostKeyException:
+                raise paramiko.SSHException(
+                    'SSH server identity has changed. Connection blocked before sending the password. '
+                    'Verify the server with its administrator and update ~/.batch3d/known_hosts or your SSH known_hosts file.') from None
+
+            # Trust the first successful manual login; later logins verify this key
+            # before password authentication. No SSH key generation is required.
+            can_save_password = True
+            if policy.learned:
+                try:
+                    known_hosts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    client.save_host_keys(str(known_hosts))
+                except OSError:
+                    can_save_password = False
+                    self.infoSignal.emit('Password Not Saved', 'Could not save the SSH server identity. Check the ~/.batch3d folder permissions.', 'warning')
+            if can_save_password:
+                try:
+                    self.passwordStore.save_password(host, port, username, passwd)
+                except PasswordStoreError as error:
+                    self.infoSignal.emit('Password Not Saved', str(error), 'warning')
+
+            client.get_transport().set_keepalive(5)
+            old_client = getattr(self, 'sshClient', None)
+            old_transport = getattr(self, 'transport', None)
+            old_sftp = getattr(self, 'sftp', None)
+            self.sshClient = client
+            self.transport = client.get_transport()
+            self.sftp = sftp
+            client = None  # Ownership transferred to this backend.
+            if old_sftp is not None:
+                old_sftp.close()
+            if old_client is not None:
+                old_client.close()
+            elif old_transport is not None:
+                old_transport.close()
+
+            self.currentDir = dir
+            self.infoSignal.emit('Server Connected', f'Remote Host:{host}', 'complete')
+            self.executeSignal.emit('serverConnected', {})
+            try:
+                self.sftpListDir(dir, False)
+            except Exception:
+                self.currentDir = '/'
+                self.sftpListDir('/', False)
+        finally:
+            passwd = None
+            if client is not None:
+                client.close()
+            self.connectionFinishedSignal.emit()
+
+
     def sftpListDir(self, dir, isSet=True, onlydir=False, recursive=False):
+        self._checkDownloadCancel()
         self.currentDir = dir
         files = self.sftp.listdir(dir)
         attr = self.sftp.listdir_attr(dir)
@@ -129,6 +277,7 @@ class backendSFTP(QObject):
     def recurrentListDir(self, path):
         files = {}
         for name, attr in zip(self.sftp.listdir(path), self.sftp.listdir_attr(path)):
+            self._checkDownloadCancel()
             # full_path = os.path.join(path, name)
             fullpath = self._joinPathLinuxStyle(path, name)
             if attr.st_mode & 0o170000 != 0o040000:
@@ -139,7 +288,10 @@ class backendSFTP(QObject):
         return files                
         
 
+    @Slot(str, dict)
     def run(self, callback, kwargs):
+        if self._stopEvent.is_set():
+            return
         self.started.emit()
         # print(kwargs)
         try:
@@ -157,22 +309,24 @@ class backendSFTP(QObject):
         self.finished.emit()
 
     def _checkDownloadCancel(self):
-        if self._downloadCancelFlag:
-            self._downloadCancelFlag = False
-            # self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })
-            # self.infoSignal.emit((('Download Cancelled', 'The download has been cancelled by user.'), 'warning'))
-            print('raise error')
-            raise IOError('Download Cancelled')
-    
+        if self._stopEvent.is_set():
+            raise InterruptedError('Remote worker is shutting down.')
+        if self._downloadCancelEvent.is_set():
+            self._downloadCancelEvent.clear()
+            raise InterruptedError('Download cancelled.')
+
     def _downloadProgress(self, a, b):
-        QApplication.processEvents()
-        self.executeSignal.emit('setDownloadProgress', {'dbytes':a, 'totalbytes':b})
         self._checkDownloadCancel()
-        
+        now = time.monotonic()
+        if a == b or now - self._lastProgressTime >= 0.05:
+            self._lastProgressTime = now
+            self.executeSignal.emit('setDownloadProgress', {'dbytes': a, 'totalbytes': b})
+
+    @Slot()
     def cancelDownload(self):
-        self._downloadCancelFlag = True
-        print('cancel download')
-        
+        # DirectConnection is intentional: only this thread-safe event is touched.
+        self._downloadCancelEvent.set()
+
     def _exist(self, filename):
         try:
             self.sftp.stat(filename)
@@ -247,7 +401,8 @@ class backendSFTP(QObject):
 
 
     def downloadFile(self, filename, **kwargs):
-        
+        self._checkDownloadCancel()
+        self._lastProgressTime = 0.0
         self.executeSignal.emit('setDownloadProgressHidden', {'hidden':False, })
         # print('download file', filename)
         # tempfile_path = './temp/temp.pkl'
@@ -269,7 +424,7 @@ class backendSFTP(QObject):
             # direct cache to memory
             # print(remoteName, '->', 'memory')
             tmpfile = io.BytesIO()
-            self.sftp.getfo(remoteName, tmpfile, callback=self._downloadProgress)
+            self.sftp.getfo(remoteName, tmpfile, callback=self._downloadProgress, max_concurrent_prefetch_requests=64)
             tmpfile.seek(0)
 
             self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })

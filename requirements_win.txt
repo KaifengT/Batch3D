@@ -9,5 +9,6 @@ trimesh
 PyOpenGL
 PyOpenGL-accelerate
 paramiko
+cryptography>=41
 natsort
 freetype-py

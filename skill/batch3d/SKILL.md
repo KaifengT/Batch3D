@@ -7,7 +7,7 @@ description: "Create Batch3D/b3d-compatible visualization artifacts only when th
 
 ## Overview
 
-Batch3D is an offline 3D viewer for local or remote 3D data. Produce either a saved dictionary file, usually `.pkl`, that Batch3D can load directly, or a Python script that runs in Batch3D and calls the `b3d` API.
+Batch3D is an offline 3D viewer for local or remote 3D data. Produce either a saved dictionary file, usually `.pkl`, that Batch3D can load directly, or a Python script that runs in Batch3D and calls the `b3d` API. Scene dictionaries support nested groups as well as flat object entries.
 
 This skill bundles `references/b3d.pyi`, copied from Batch3D's root API stub. Use this markdown file for visualization data schemas, and use `references/b3d.pyi` for exact callable APIs.
 
@@ -43,7 +43,7 @@ Choose one primary route. Do not mix the save-file route and API-script route un
 
 Save-file route:
 - Use when the user mentions saving a file, saving a visualization file, creating a Batch3D-viewable `.pkl/.npy/.npz`, or writing a script whose job is to save a visualization file.
-- Create a top-level `dict[str, value]` and write it with `pickle.dump(..., "wb")` by default.
+- Create a top-level `dict[str, value]`, preserving any requested nested groups, and write it with `pickle.dump(..., "wb")` by default.
 - Prefer the schemas in this file. Do not call `b3d` or require Batch3D to be running unless the user asks for runtime preview.
 
 API-script route:
@@ -56,10 +56,11 @@ API-script route:
 1. Select the save-file route or API-script route using the rules above.
 
 2. Use supported values:
+   - Nested `dict` groups to organize related objects; group values can contain further groups or supported leaves. Flat scenes remain valid.
    - `numpy.ndarray` for point clouds, lines, bounding boxes, coordinate transforms, and axes.
    - `trimesh.Trimesh` or `trimesh.Scene` objects for mesh data by default, including meshes with PBR materials, transparency, or textures.
    - `dict` with `vertex` and `face` for mesh data only when the user explicitly asks for a vertex/face dictionary or a pure numpy mesh representation.
-   - `dict` whose key contains `camera` for camera rendering visualization/preview and optional image rendering visualization/preview.
+   - Camera dictionaries whose own key contains `camera` and whose fields include `intrinsic`/`intrinsics`, using the camera schema below. A group named `cameras` is still a group when it has no intrinsic field.
    - File paths only inside scripts, not as the default saved pickle format.
 
 3. Normalize arrays:
@@ -78,7 +79,49 @@ Use descriptive object keys. Batch3D also parses key substrings and suffixes:
 - Add `#RRGGBB` or `#RRGGBBAA` only when the user explicitly requests a uniform color. If adding size too, put an underscore after the hex code: `points_#00A2FFDD_&3`.
 - Add `&<number>` only when the user explicitly requests point or line size. Example: `axis_&5`, `pointcloud_&10`.
 
-If geometry arrays include per-vertex colors, embedded colors override the key color.
+Apply these naming rules to the leaf object key only. Group names do not supply `line`, `bbox`, color, or size settings to their descendants. If geometry arrays include per-vertex colors, embedded colors override the key color.
+
+## Nested Dictionary Groups
+
+Preserve a user's hierarchy instead of flattening it. Choose groups for related objects when useful, and keep a single flat object simple. Names may repeat under different groups.
+
+Classify each dictionary value in this order:
+
+1. If it contains both exact keys `vertex` and `face`, treat the entire dictionary as one mesh. Keep its schema unchanged; `v`/`f` are not mesh aliases. Mesh data is atomic, so do not recurse into its vertex/face arrays as scene objects.
+2. If its own key contains `camera` (case-insensitive) and it has an intrinsic field, treat it as one camera entry using the camera schema below.
+3. Otherwise recurse as a group. A missing mesh key does not make a group an invalid mesh. Ignore empty groups and non-geometry metadata without reporting missing-key warnings; supported geometry inside a partial dictionary can still be displayed as group members.
+
+For example, when a vertex/face representation is requested:
+
+```python
+scene = {
+    "group1": {"pcd1": points1, "pcd2": points2},
+    "group2": {
+        "mesh1": {"vertex": vertices, "face": faces},
+        "nested": {"pcd1": points3},
+    },
+    "metadata": {"description": "ignored by the viewer"},
+}
+```
+
+The object tree is expandable. A group eye switch overwrites every descendant's visibility. A member can then be toggled independently; a small orange dot marks mixed group visibility. Showing the group again makes all members visible, including previously hidden members.
+
+Saved scenes can use `pickle.dump(scene, stream)`, `np.save("scene.npy", scene)`, or `np.savez("scene.npz", **scene)`. The viewer unwraps dictionaries stored as scalar NumPy object arrays. Prefer `.pkl` unless another format is requested.
+
+In API scripts, address a nested object or subgroup with a tuple of original keys:
+
+```python
+b3d.updateObj(scene)
+b3d.setObjectProps("group1", {"isShow": False})
+b3d.setObjectProps(("group1", "pcd1"), {"isShow": True})
+b3d.setObjectProps("group1", {"isShow": True})
+b3d.setObjectProps(("group2", "nested"), {"isShow": False})
+b3d.setObjTransform(("group2", "mesh1"), transform)
+```
+
+Use `b3d.setObjectProps` for group/member visibility and size controls, and `b3d.setObjTransform` for a single geometry leaf. Low-level renderer IDs join path components with `/`, escaping `~` as `~0` and `/` as `~1`; prefer tuple paths in the high-level API.
+
+`b3d.add`/`addObj` merge at the top level: passing a same-named group replaces that entire group's contents, rather than merging its children. To retain siblings, copy the existing group and submit the complete edited group. `b3d.updateObj` replaces the whole scene. `b3d.rm("group1")` removes a top-level group and all descendants; `rm` does not take tuple paths for nested-member deletion. `getWorkspaceObj()` returns a shallow copy preserving the nested structure.
 
 ## Data Schema
 
@@ -116,7 +159,7 @@ Mesh:
 - Key: not preferred, mainly depend on object class.
 - Preferred value: a `trimesh.Trimesh` or `trimesh.Scene` object. Batch3D can load trimesh objects from pickle entries, and this preserves `trimesh` materials, PBR settings, transparency, UVs, and textures.
 - For PBR or transparent mesh visualization, set `mesh.visual.material = trimesh.visual.material.PBRMaterial(...)`. For alpha blending, use `alphaMode="BLEND"` and an RGBA `baseColorFactor`.
-- Fallback value, only when explicitly requested: dict with `vertex` and `face`.
+- Fallback value, only when explicitly requested: dict containing both exact keys `vertex` and `face`; otherwise it is a group, not an incomplete mesh.
 - Fallback `vertex`: ndarray shaped `(N, 3)`, `(N, 6)`, `(N, 7)`, `(N, 9)`, or `(N, 10)`.
 - Fallback vertex columns: `xyz`, optional `rgb` or `rgba`, optional normal `nx, ny, nz` for 9/10-column vertices.
 - Fallback `face`: integer ndarray shaped `(M, 3)` with valid vertex indices.
@@ -200,7 +243,7 @@ camera_entry = {
 
 ## Batches
 
-Batch3D slices arrays with more than 2 dimensions by the first dimension. The default slice value `-1` loads the whole array and flattens all leading dimensions for display. Slice values `0..T-1` load `array[t:t+1]`.
+Batch3D recursively slices geometry-array leaves with more than 2 dimensions by the first dimension, preserving group structure. The default slice value `-1` loads the whole array and flattens all leading dimensions for display. A slice value `t` loads `array[t:t+1]`; for shorter non-empty leaves, it clamps to their last batch. Mesh dictionaries and camera entries remain atomic: their internal arrays are not independently sliced.
 
 Use these patterns:
 
@@ -329,13 +372,13 @@ b3d.GL.camera.setCamera(distance=5.0)
 
 Useful script calls:
 
-- `b3d.add(data)` or `b3d.addObj(data)`: merge objects into the current scene.
+- `b3d.add(data)` or `b3d.addObj(data)`: merge top-level objects/groups into the current scene, replacing any same-named group in full.
 - `b3d.updateObj(data)`: reset the current scene with new objects.
-- `b3d.rm(key_or_keys)` or `b3d.rmObj(key_or_keys)`: remove objects.
+- `b3d.rm(key_or_keys)` or `b3d.rmObj(key_or_keys)`: remove top-level objects/groups, including all group descendants.
 - `b3d.clear()`: clear all objects.
 - `b3d.getWorkspaceObj()`: get the current raw workspace dictionary.
-- `b3d.setObjTransform(name, transform)`: set an object's `(4, 4)` transform.
-- `b3d.setObjectProps(name, {"size": value, "isShow": bool})`: update object display properties.
+- `b3d.setObjTransform(name_or_tuple_path, transform)`: set a geometry leaf's `(4, 4)` transform.
+- `b3d.setObjectProps(name_or_tuple_path, {"size": value, "isShow": bool})`: update a leaf or every descendant of a group. Size applies to leaves with a size control.
 - `b3d.add("path/to/model.obj")`: load supported mesh files such as `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.pcd`, or `.xyz`.
 
 If creating a PySide UI script, keep the widget in a module-level variable and call `window.show()` so the window is not garbage-collected.

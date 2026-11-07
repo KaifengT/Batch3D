@@ -727,6 +727,14 @@ class b3d(QMainWindow):
         pass
             
     def setObjectProps(key, props:dict):
+        """Set display properties on a leaf or every descendant of a group.
+
+        key: top-level name or tuple of original dictionary keys, e.g.
+            ('group1', 'pcd1') or ('group2', 'nested').
+        props: 'isShow' controls visibility; 'size' applies to adjustable leaves.
+            Group visibility overwrites all descendant states. Members can then
+            be toggled independently without a separate parent visibility mask.
+        """
         pass
 
     def setWorkspaceObj(obj):
@@ -748,8 +756,11 @@ class b3d(QMainWindow):
         Args:
             data (dict|list|tuple|str): dictionary of objects to add or path(s). If data is a dict, it should be in the format of {key: value}, where
                 - key (str): object name
-                - value (trimesh.parent.Geometry3D, np.ndarray, dict, None): object data
-                if value is None, the object named <key> will be removed from the scene
+                - value (trimesh.parent.Geometry3D, np.ndarray, dict, None): object data.
+                  A dict with both 'vertex' and 'face' is one mesh; other dicts
+                  form nested groups, except camera calibration entries.
+                Merge is by top-level key: a same-named group is replaced in full.
+                If value is None, remove that top-level object/group and descendants.
         Example:
         ```
             data = {
@@ -775,8 +786,11 @@ class b3d(QMainWindow):
         Args:
             data (dict|list|tuple|str): dictionary of objects to add or path(s). If data is a dict, it should be in the format of {key: value}, where
                 - key (str): object name
-                - value (trimesh.parent.Geometry3D, np.ndarray, dict, None): object data
-                if value is None, the object named <key> will be removed from the scene
+                - value (trimesh.parent.Geometry3D, np.ndarray, dict, None): object data.
+                  A dict with both 'vertex' and 'face' is one mesh; other dicts
+                  form nested groups, except camera calibration entries.
+                Merge is by top-level key: a same-named group is replaced in full.
+                If value is None, remove that top-level object/group and descendants.
         Example:
         ```
             data = {
@@ -798,7 +812,7 @@ class b3d(QMainWindow):
       
     def updateObj(data:dict[str, Optional[trimesh.parent.Geometry3D|np.ndarray|dict]]|list[str]|tuple[str]|str):
         '''
-        Reset objects in current scene
+        Replace the entire scene with a flat or nested object dictionary.
         Args:
             data: same as addObj()
         '''
@@ -806,9 +820,9 @@ class b3d(QMainWindow):
         
     def rmObj(key:str|list[str]):
         '''
-        Remove object named <key> from current scene
+        Remove top-level objects/groups and all their descendants.
         Args:
-            key (str or list of str): object name(s) to remove
+            key (str or list of str): top-level name(s); nested tuple paths are not accepted.
         '''
         pass
 
@@ -820,7 +834,7 @@ class b3d(QMainWindow):
         
     def getWorkspaceObj() -> dict:
         '''
-        Get a copy of the current workspace object dictionary
+        Get a shallow copy of the workspace dictionary, preserving nested groups.
         Returns:
             workspace_obj (dict): A copy of the current workspace object dictionary
         '''
@@ -840,7 +854,8 @@ class b3d(QMainWindow):
         Set the transformation matrix for an object in the OpenGL widget.
         
         Parameters:
-        - ID: The identifier for the object.
+        - ID: A geometry leaf name or tuple path, e.g. ('group2', 'mesh1').
+          Group transforms are not supported by this method.
         - transform: A 4x4 transformation matrix.
         """
         pass

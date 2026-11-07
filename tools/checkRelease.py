@@ -24,7 +24,7 @@ def checkReleaseonGithub(owner, repo, current_version):
             }
         )
         
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=10) as response:
             data = json.loads(response.read().decode('utf-8'))
         
         for release in data:

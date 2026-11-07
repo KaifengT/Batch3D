@@ -12,7 +12,7 @@ from typing import List, Tuple, Union, TextIO
 from types import ModuleType
 import webbrowser
 from PySide6.QtWidgets import ( QApplication, QMainWindow, QTableWidgetItem, QWidget, QFileDialog, QDialog, QTextEdit, QGraphicsDropShadowEffect, QHBoxLayout, QVBoxLayout, QLabel, QAbstractItemView)
-from PySide6.QtCore import  QSize, QThread, Signal, Qt, QPropertyAnimation, QEasingCurve, QPoint, QRect, QObject, QTimer, QEvent, QEventLoop
+from PySide6.QtCore import  QSize, QThread, Signal, Qt, QPropertyAnimation, QEasingCurve, QPoint, QRect, QObject, QTimer, QEvent, QEventLoop, QVariantAnimation, Slot
 from PySide6.QtGui import QCloseEvent, QIcon, QFont, QAction, QColor, QSurfaceFormat, QTextCursor, QCursor, QDropEvent
 import multiprocessing
 import io
@@ -36,6 +36,11 @@ from trimesh.visual.color import ColorVisuals
 from trimesh.scene.transforms import SceneGraph
 from concurrent.futures import ThreadPoolExecutor
 from tools.getTime import humanTimeDiff
+from tools.objectTree import is_mesh_dict, iter_object_entries, map_object_tree, object_key
+from tools.fileFilter import compile_filename_filter
+from tools.sshCredentials import PasswordStoreError, SSHPasswordStore, normalize_endpoint
+from ui.objectTreeWidget import ObjectTreeWidget
+from ui.panelControls import PanelSplitter, PanelWidthHandle, FileFilterBar, configure_panel_scrolling
 import importlib
 # This is to avoid the error: "ImportError: numpy.core.multiarray failed to import"
 import numpy.core.multiarray
@@ -64,9 +69,9 @@ CONSOLE_HEIGHT = 250
 
 DEFAULT_SIZE = 3
 
-B3D_VERSION = '1.10.2'
+B3D_VERSION = '1.10.3'
 B3D_VERSION_SUFFIX = ''
-B3D_BUILD = '2605'
+B3D_BUILD = '2611'
 
 
 class MyFluentIcon(FluentIconBase, Enum):
@@ -134,8 +139,9 @@ class RemoteUI(QDialog):
     closedSignal = Signal()
     showSiganl = Signal()
     executeSignal = Signal(str, dict)
+    credentialRequestSignal = Signal(str, dict)
 
-    def __init__(self, parent:QWidget=None) -> None:
+    def __init__(self, parent:QWidget=None, passwordStore=None) -> None:
         super().__init__(parent,)
         self.ui = Ui_RemoteWidget()
         self.ui.setupUi(self)
@@ -168,6 +174,92 @@ class RemoteUI(QDialog):
         self.ui.pushButton_refresh.setDisabled(True)
 
         self.configPath = os.path.join(DEFAULT_WORKSPACE, 'ssh.config')
+        self.passwordStore = passwordStore if passwordStore is not None else SSHPasswordStore()
+        self._connecting = False
+        self._credentialRequestId = 0
+        password_row = QHBoxLayout()
+        self.passwordStatusLabel = BodyLabel(self)
+        self.passwordStatusLabel.setWordWrap(True)
+        self.forgetPasswordButton = PushButton('Forget Password', self)
+        self.forgetPasswordButton.setEnabled(False)
+        password_row.addWidget(self.passwordStatusLabel, 1)
+        password_row.addWidget(self.forgetPasswordButton)
+        self.ui.verticalLayout.insertLayout(2, password_row)
+        self.forgetPasswordButton.clicked.connect(self.forgetPassword)
+        self.ui.lineEdit_passwd.setToolTip('Leave blank to use the saved password. A new password replaces it only after a successful connection.')
+        self._passwordRefreshTimer = QTimer(self)
+        self._passwordRefreshTimer.setSingleShot(True)
+        self._passwordRefreshTimer.setInterval(150)
+        self._passwordRefreshTimer.timeout.connect(self.refreshSavedPassword)
+        for field in (self.ui.lineEdit_host, self.ui.lineEdit_port, self.ui.lineEdit_username):
+            field.textChanged.connect(lambda _text: self._passwordRefreshTimer.start())
+            field.textEdited.connect(lambda _text: self.ui.lineEdit_passwd.clear())
+        self.refreshSavedPassword()
+
+    def _requestCredentialStatus(self, action):
+        if self._connecting:
+            return
+        try:
+            host, port, username = normalize_endpoint(self.ui.lineEdit_host.text(),
+                                                      self.ui.lineEdit_port.text(),
+                                                      self.ui.lineEdit_username.text())
+        except ValueError:
+            self._credentialRequestId += 1
+            self.passwordStatusLabel.setText('Enter the server and username')
+            self.forgetPasswordButton.setEnabled(False)
+            self.ui.lineEdit_passwd.setPlaceholderText('Password')
+            return
+        self._credentialRequestId += 1
+        self.passwordStatusLabel.setText('Checking saved password...' if action == 'check' else 'Forgetting saved password...')
+        self.forgetPasswordButton.setEnabled(False)
+        self.credentialRequestSignal.emit(action, {
+            'host': host, 'port': port, 'username': username, 'request_id': self._credentialRequestId})
+
+    def refreshSavedPassword(self):
+        # All file access, encryption and lock acquisition belongs to the worker.
+        self._requestCredentialStatus('check')
+
+    @Slot(dict)
+    def applyCredentialStatus(self, response):
+        if response['request_id'] != self._credentialRequestId or self._connecting:
+            return
+        try:
+            current = normalize_endpoint(self.ui.lineEdit_host.text(), self.ui.lineEdit_port.text(),
+                                         self.ui.lineEdit_username.text())
+        except ValueError:
+            return
+        if current != (response['host'], response['port'], response['username']):
+            return
+        saved = response['saved']
+        error = response['error']
+        message = ('Saved passwords unavailable; enter password manually' if error else
+                   'Saved password available' if saved else 'Password saved after a successful connection')
+        self.passwordStatusLabel.setText(message)
+        self.passwordStatusLabel.setToolTip(error or message)
+        self.forgetPasswordButton.setEnabled(saved)
+        self.ui.lineEdit_passwd.setPlaceholderText('Saved password (leave blank to use)' if saved else 'Password')
+        if error and response['action'] == 'forget':
+            self.showInfo({'title': 'Saved Password', 'message': error, 'mtype': 'warning'})
+
+    def forgetPassword(self):
+        self.ui.lineEdit_passwd.clear()
+        self._requestCredentialStatus('forget')
+
+    def setConnectionPending(self, pending):
+        self._connecting = pending
+        if pending:
+            self._passwordRefreshTimer.stop()
+            self._credentialRequestId += 1
+        for field in (self.ui.lineEdit_host, self.ui.lineEdit_port, self.ui.lineEdit_username,
+                      self.ui.lineEdit_passwd, self.ui.pushButton_connect):
+            field.setEnabled(not pending)
+        self.forgetPasswordButton.setEnabled(False)
+        self.ui.pushButton_connect.setText('Connecting...' if pending else 'Connect Server')
+
+    @Slot()
+    def connectionFinished(self):
+        self.setConnectionPending(False)
+        self.refreshSavedPassword()
 
     def bytestoReadable(self, n):
         symbols = ('K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y')
@@ -200,6 +292,8 @@ class RemoteUI(QDialog):
         except:
             print('loadSettings error, using default settings')
             traceback.print_exc()
+        self.ui.lineEdit_passwd.clear()
+        self.refreshSavedPassword()
 
     def saveSettings(self, ):
 
@@ -220,13 +314,24 @@ class RemoteUI(QDialog):
             traceback.print_exc()
 
     def connectSFTP(self, ):
+        if self._connecting:
+            return
+        try:
+            host, port, username = normalize_endpoint(self.ui.lineEdit_host.text(),
+                                                      self.ui.lineEdit_port.text(),
+                                                      self.ui.lineEdit_username.text())
+        except ValueError:
+            self.showInfo({'title': 'SSH Connection', 'message': 'Enter a host, a port between 1 and 65535, and a username.', 'mtype': 'warning'})
+            return
         self.saveSettings()
+        self.setConnectionPending(True)
         self.executeSignal.emit('connectSFTP', {
-            'host':self.ui.lineEdit_host.text(),
-            'port':self.ui.lineEdit_port.text(),
-            'username':self.ui.lineEdit_username.text(),
-            'passwd':self.ui.lineEdit_passwd.text(),
-            'dir':self.ui.lineEdit_dir.text()})
+            'host': host,
+            'port': port,
+            'username': username,
+            'passwd': self.ui.lineEdit_passwd.text(),
+            'dir': self.ui.lineEdit_dir.text()})
+        self.ui.lineEdit_passwd.clear()
 
     def chdirSFTP(self, row, col):
         if self.ui.tableWidget.item(row, 0).isdir:
@@ -247,6 +352,7 @@ class RemoteUI(QDialog):
         print('openFolder_background')
         self.executeSignal.emit('sftpListDir', {'dir':self.ui.lineEdit_dir.text(), 'recursive':(False, True)[self.ui.comboBox.currentIndex()]})
 
+    @Slot(dict, str)
     def setFolderContents(self, files_dict:dict, dirname:str):
         self.ui.tableWidget.setRowCount(0)
         self.ui.tableWidget.scrollToTop()
@@ -340,6 +446,8 @@ class RemoteUI(QDialog):
 
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._passwordRefreshTimer.stop()
+        self.ui.lineEdit_passwd.clear()
         self.closedSignal.emit()
         return super().closeEvent(event)
 
@@ -854,8 +962,8 @@ class dataParser:
 
     @staticmethod
     def parseDict(k:str, v:dict):
-        assert 'vertex' in v.keys(), 'mesh missing vertex(vertex)'
-        assert 'face' in v.keys(), 'mesh missing face(face)'
+        if not is_mesh_dict(v):
+            return None, k, ((0.9, 0.9, 0.9),), False
         assert hasattr(v['vertex'], 'shape'), 'mesh vertex must be numpy array'
         assert hasattr(v['face'], 'shape'), 'mesh face must be numpy array'
         if v['vertex'].shape[-1] == 3:
@@ -942,20 +1050,29 @@ class dataParser:
 
     @staticmethod
     def loadNpFile(file) -> dict:
+        def unwrap(value):
+            # np.save/np.savez wrap dictionaries in scalar object arrays.
+            if isinstance(value, np.ndarray) and value.shape == () and value.dtype == object:
+                item = value.item()
+                if isinstance(item, dict):
+                    return {key: unwrap(child) for key, child in item.items()}
+            if isinstance(value, dict):
+                return {key: unwrap(child) for key, child in value.items()}
+            return value
 
         obj = np.load(file, allow_pickle=True)
-
+        if isinstance(obj, np.lib.npyio.NpzFile):
+            try:
+                obj_dict = {key: unwrap(obj[key]) for key in obj.files}
+            finally:
+                obj.close()
+            return obj_dict
+        obj = unwrap(obj)
         if isinstance(obj, dict):
-            ...
-        elif isinstance(obj, np.lib.npyio.NpzFile):
-            obj = dict(obj)
-
-        elif isinstance(obj, np.ndarray):
-            obj = {'numpy file': obj}
-        else:
-            raise ValueError(f'Unknown numpy file type: {type(obj)}')
-
-        return obj
+            return obj
+        if isinstance(obj, np.ndarray):
+            return {'numpy file': obj}
+        raise ValueError(f'Unknown numpy file type: {type(obj)}')
 
     @staticmethod
     def loadFromAny(fullpath, extName):
@@ -1032,6 +1149,7 @@ class App(QMainWindow):
     sftpSignal = Signal(str, dict)
     quitBackendSignal = Signal()
     sftpDownloadCancelSignal = Signal()
+    sftpShutdownSignal = Signal()
     checkSignal = Signal(str)
 
     # NOTE: this signal should not be used for internal
@@ -1066,8 +1184,9 @@ class App(QMainWindow):
         self.arrowSizeBindLineLength = dataParser.DEFAULT_ARROW_SIZE_BIND_LINE_LENGTH
         self.arrowSize = dataParser.DEFAULT_ARROW_SIZE
 
+        self._panelWidthRatio = TOOL_UI_WIDTH / 1600
+        self._panelReveal = 1.0
         self.ui.tool.setFixedWidth(TOOL_UI_WIDTH)
-        self.ui.tool.setMinimumHeight(TOOL_UI_WIDTH)
         self.ui.tool.setParent(self)
         self.ui.tool.move(15, 10)
         # add shadow
@@ -1079,9 +1198,10 @@ class App(QMainWindow):
         self.ui.tool.setGraphicsEffect(self.shadow)
 
 
-        self.tool_anim = QPropertyAnimation(self.ui.tool, b"pos")
+        self.tool_anim = QVariantAnimation(self)
         self.tool_anim.setDuration(200)
         self.tool_anim.setEasingCurve(QEasingCurve.InOutQuart)
+        self.tool_anim.valueChanged.connect(self._setPanelReveal)
 
         self.tool_anim_button = ToggleToolButton(FIF.PIN, self)
         self.tool_anim_button.move(TOOL_UI_WIDTH+30, 15)
@@ -1089,9 +1209,6 @@ class App(QMainWindow):
         self.tool_anim_button.toggle()
         self.tool_anim_button.toggled.connect(self.moveToolWidget)
 
-        self.tool_b_anim = QPropertyAnimation(self.tool_anim_button, b"pos")
-        self.tool_b_anim.setDuration(200)
-        self.tool_b_anim.setEasingCurve(QEasingCurve.InOutQuart)
 
         # self.windowBlocker = windowBlocker(self)
 
@@ -1125,12 +1242,13 @@ class App(QMainWindow):
 
         self.obj_properties = {}
 
-        self.ui.tableWidget_obj.setColumnWidth(0, 40)
-        self.ui.tableWidget_obj.setColumnWidth(1, 200)
-
-        self.ui.tableWidget_obj.setBorderVisible(True)
-        self.ui.tableWidget_obj.setBorderRadius(6)
-        self.ui.tableWidget_obj.setSortingEnabled(False)
+        old_object_table = self.ui.tableWidget_obj
+        self.ui.tableWidget_obj = ObjectTreeWidget(self.ui.tool)
+        self.ui.verticalLayout.replaceWidget(old_object_table, self.ui.tableWidget_obj)
+        old_object_table.hide()
+        old_object_table.deleteLater()
+        self.ui.tableWidget_obj.objectPropsChanged.connect(self.ui.openGLWidget.setObjectProps)
+        self._setupResizablePanel()
 
         self.ui.tableWidget.setBorderVisible(True)
         self.ui.tableWidget.setBorderRadius(6)
@@ -1150,9 +1268,12 @@ class App(QMainWindow):
         self.tableWidgetRefreshAction.triggered.connect(self.refreshFileList)
         self.tableWidgetOpeninFileBrowserAction = Action(FIF.LINK, 'Open in File Browser', self)
         self.tableWidgetOpeninFileBrowserAction.triggered.connect(self._openInFileBrowser)
+        self.tableWidgetCopyPathAction = Action(FIF.COPY, 'Copy file path', self)
+        self.tableWidgetCopyPathAction.triggered.connect(self._copyFilePath)
         self.tableWidgetMergeAction = Action(FIF.ADD, 'Merge', self)
         self.tableWidgetMergeAction.triggered.connect(self._mergeFiletoScene)
-        self.tableWidgetMenu.addActions([self.tableWidgetRefreshAction, self.tableWidgetOpeninFileBrowserAction, self.tableWidgetMergeAction])
+        self.tableWidgetMenu.addActions([self.tableWidgetRefreshAction, self.tableWidgetOpeninFileBrowserAction,
+                                         self.tableWidgetCopyPathAction, self.tableWidgetMergeAction])
 
         self.tableCurrentHoverItem = None
 
@@ -1178,11 +1299,16 @@ class App(QMainWindow):
         self.backendSFTP.executeSignal.connect(self.backendExeUICallback)
 
 
-        self.sftpDownloadCancelSignal.connect(self.backendSFTP.cancelDownload)
+        self.sftpDownloadCancelSignal.connect(self.backendSFTP.cancelDownload, Qt.DirectConnection)
+        self.sftpShutdownSignal.connect(self.backendSFTP.shutdown, Qt.QueuedConnection)
+        self.backendSFTP.shutdownFinished.connect(self.backendSFTPThread.quit, Qt.DirectConnection)
 
-        self.remoteUI = RemoteUI()
-        self.remoteUI.executeSignal.connect(self.backendSFTP.run)
-        self.sftpSignal.connect(self.backendSFTP.run)
+        self.remoteUI = RemoteUI(passwordStore=self.backendSFTP.passwordStore)
+        self.remoteUI.executeSignal.connect(self.backendSFTP.run, Qt.QueuedConnection)
+        self.remoteUI.credentialRequestSignal.connect(self.backendSFTP.credentialsRequest, Qt.QueuedConnection)
+        self.backendSFTP.credentialStatusSignal.connect(self.remoteUI.applyCredentialStatus, Qt.QueuedConnection)
+        self.backendSFTP.connectionFinishedSignal.connect(self.remoteUI.connectionFinished)
+        self.sftpSignal.connect(self.backendSFTP.run, Qt.QueuedConnection)
         self.backendSFTP.infoSignal.connect(self.popMessage)
 
         self.fileDetailUI = fileDetailInfoUI()
@@ -1282,6 +1408,7 @@ class App(QMainWindow):
 
 
         self.setupScriptEnv()
+        self._layoutToolPanel()
 
 
 
@@ -1336,20 +1463,106 @@ class App(QMainWindow):
             self.console.setGlobals(self.script_namespace)
             # self.script_namespace = {'Batch3D':self, 'b3d':self}
 
-    def moveToolWidget(self, hide=True):
+    def _setupResizablePanel(self):
+        layout = self.ui.verticalLayout
+        index = layout.indexOf(self.ui.tableWidget)
+        layout.removeWidget(self.ui.tableWidget)
+        layout.removeWidget(self.ui.tableWidget_obj)
+        layout.removeItem(self.ui.horizontalLayout_9)
+        layout.removeItem(self.ui.horizontalLayout_10)
+
+        self.ui.panelSplitter = PanelSplitter(self.ui.tool)
+        self.ui.tableWidget.setMinimumHeight(80)
+        self.ui.tableWidget_obj.setMinimumHeight(80)
+        file_section = QWidget(self.ui.panelSplitter)
+        file_layout = QVBoxLayout(file_section)
+        file_layout.setContentsMargins(0, 0, 0, 0)
+        file_layout.setSpacing(6)
+        self._fileFilterMatcher = compile_filename_filter('')
+        self.ui.fileFilterBar = FileFilterBar(file_section)
+        self.ui.fileFilterBar.filterChanged.connect(self._applyFileFilter)
+        file_layout.addWidget(self.ui.fileFilterBar)
+        file_layout.addWidget(self.ui.tableWidget, 1)
+        file_section.setMinimumHeight(120)
+        self.ui.panelSplitter.addWidget(file_section)
+
+        object_section = QWidget(self.ui.panelSplitter)
+        object_layout = QVBoxLayout(object_section)
+        object_layout.setContentsMargins(0, 0, 0, 0)
+        object_layout.addLayout(self.ui.horizontalLayout_9)
+        object_layout.addLayout(self.ui.horizontalLayout_10)
+        object_layout.addWidget(self.ui.tableWidget_obj, 1)
+        object_section.setMinimumHeight(160)
+        self.ui.panelSplitter.addWidget(object_section)
+        self.ui.panelSplitter.setSizes([300, 400])
+        layout.insertWidget(index, self.ui.panelSplitter, 1)
+        margins = layout.contentsMargins()
+        layout.setContentsMargins(margins.left(), margins.top(), max(12, margins.right()), margins.bottom())
+
+        self.panelWidthHandle = PanelWidthHandle(self.ui.tool)
+        self.panelWidthHandle.widthRequested.connect(self._setPanelWidth)
+        configure_panel_scrolling(self.ui.tableWidget)
+        configure_panel_scrolling(self.ui.tableWidget_obj)
+
+    def _applyFileFilter(self, query=None):
+        if query is not None:
+            self._fileFilterMatcher = compile_filename_filter(query)
+        table = self.ui.tableWidget
+        blocked = table.blockSignals(True)
+        updates_enabled = table.updatesEnabled()
+        table.setUpdatesEnabled(False)
+        try:
+            for row in range(table.rowCount()):
+                item = table.item(row, 0)
+                table.setRowHidden(row, item is not None and not self._fileFilterMatcher(item.text()))
+            if table.currentRow() >= 0 and table.isRowHidden(table.currentRow()):
+                table.clearSelection()
+                table.setCurrentCell(-1, -1)
+        finally:
+            table.setUpdatesEnabled(updates_enabled)
+            table.blockSignals(blocked)
+
+    def _panelWidthBounds(self):
+        # Round inward so the actual pixel width stays inside 20% .. 60%.
+        return (self.width() + 4) // 5, 3 * self.width() // 5
+
+    def _setPanelWidth(self, width):
+        minimum, maximum = self._panelWidthBounds()
+        width = max(minimum, min(maximum, int(width)))
+        self._panelWidthRatio = width / max(1, self.width())
+        self._layoutToolPanel()
+
+    def _setPanelReveal(self, value):
+        self._panelReveal = max(0.0, min(1.0, float(value)))
+        self._layoutToolPanel()
+
+    def _layoutToolPanel(self):
+        if not hasattr(self, '_panelWidthRatio'):
+            return
+        minimum, maximum = self._panelWidthBounds()
+        width = max(minimum, min(maximum, round(self.width() * self._panelWidthRatio)))
+        panel = self.ui.tool
+        panel.setFixedWidth(width)
+        panel.setFixedHeight(max(1, self.height() - PROGBAR_HEIGHT))
+        hidden_x = -width - 20
+        panel.move(round(hidden_x + (15 - hidden_x) * self._panelReveal), 10)
+        pin_x = round(15 + (width + 15) * self._panelReveal)
+        if hasattr(self, 'tool_anim_button'):
+            self.tool_anim_button.move(pin_x, 15)
+        if hasattr(self, 'panelWidthHandle'):
+            self.panelWidthHandle.setGeometry(width - 10, 12, 10, max(0, panel.height() - 24))
+            self.panelWidthHandle.setEnabled(self._panelReveal == 1.0)
+            self.panelWidthHandle.raise_()
+        if hasattr(self, 'console'):
+            height = min(self.console.height(), max(1, self.height() - PROGBAR_HEIGHT))
+            self.console.setGeometry(pin_x, self.height() - height - PROGBAR_HEIGHT + 5,
+                                     max(1, self.width() - pin_x - 15), height)
+
+    def moveToolWidget(self, show=True):
         self.tool_anim.stop()
-        self.tool_b_anim.stop()
-        self.tool_anim.setStartValue(self.ui.tool.pos())
-        self.tool_b_anim.setStartValue(self.tool_anim_button.pos())
-        if not hide:
-            self.tool_anim.setEndValue(QPoint(-400, self.ui.tool.pos().y()))
-            self.tool_b_anim.setEndValue(QPoint(15, self.tool_anim_button.pos().y()))
-        else:
-            self.tool_anim.setEndValue(QPoint(20, self.ui.tool.pos().y()))
-            self.tool_b_anim.setEndValue(QPoint(TOOL_UI_WIDTH+30, self.tool_anim_button.pos().y()))
+        self.tool_anim.setStartValue(self._panelReveal)
+        self.tool_anim.setEndValue(1.0 if show else 0.0)
         self.tool_anim.start()
-        self.tool_b_anim.start()
-        self.update()
 
     def openFolder(self, path=None):
 
@@ -1374,6 +1587,7 @@ class App(QMainWindow):
                 self.addFiletoTable(f, fp, mtime=dt)
 
         self.ui.tableWidget.setSortingEnabled(True)
+        self._applyFileFilter()
 
         if self.ui.tableWidget.rowCount() > 0:
             self.ui.tableWidget.blockSignals(True)
@@ -1395,6 +1609,7 @@ class App(QMainWindow):
         for k, v in filelist.items():
             self.addFiletoTable(k, dirname + '/' + k, isRemote=True, mtime=v.get('mtime', datetime.datetime.fromtimestamp(0)))
         self.ui.tableWidget.setSortingEnabled(True)
+        self._applyFileFilter()
         self.currentPath = DEFAULT_WORKSPACE
 
         if self.ui.tableWidget.rowCount() > 0:
@@ -1417,26 +1632,31 @@ class App(QMainWindow):
             self.popMessage('Info', 'No files to refresh', 'complete')
 
     def _popFileTableMenu(self, pos):
+        table = self.ui.tableWidget
+        clicked = table.itemAt(pos)
+        # Both columns refer to the filename item, which owns the source path.
+        self.tableCurrentHoverItem = table.item(clicked.row(), 0) if clicked is not None else None
+        has_file = self.tableCurrentHoverItem is not None and bool(self.tableCurrentHoverItem.fullpath)
+        self.tableWidgetCopyPathAction.setEnabled(has_file)
+        self.tableWidgetMergeAction.setEnabled(has_file)
 
-        if self.ui.tableWidget.rowCount() > 0:
+        if table.rowCount() > 0:
             self.tableWidgetRefreshAction.setEnabled(True)
-            if isinstance(self.ui.tableWidget.item(0, 0), cellWidget):
-                if not self.ui.tableWidget.item(0, 0).isRemote:
-                    self.tableWidgetOpeninFileBrowserAction.setEnabled(True)
-                else:
-                    self.tableWidgetOpeninFileBrowserAction.setEnabled(False)
+            first = table.item(0, 0)
+            self.tableWidgetOpeninFileBrowserAction.setEnabled(isinstance(first, cellWidget) and not first.isRemote)
         else:
             self.tableWidgetRefreshAction.setEnabled(False)
             self.tableWidgetOpeninFileBrowserAction.setEnabled(False)
+        self.tableWidgetMenu.popup(table.viewport().mapToGlobal(pos))
 
-        self.tableWidgetMenu.popup(self.ui.tableWidget.mapToGlobal(pos))
-
-        self.tableCurrentHoverItem = self.ui.tableWidget.itemAt(pos)
-        if self.tableCurrentHoverItem is not None:
-            self.tableWidgetMergeAction.setEnabled(True)
-        else:
-            self.tableWidgetMergeAction.setEnabled(False)
-
+    def _copyFilePath(self):
+        item = self.tableCurrentHoverItem
+        if item is None or not item.fullpath:
+            return
+        path = item.fullpath
+        if not item.isRemote:
+            path = os.path.normpath(os.path.abspath(path))
+        QApplication.clipboard().setText(path)
 
     def _openInFileBrowser(self, ):
         if os.path.exists(self.currentPath) and os.path.isdir(self.currentPath):
@@ -1468,151 +1688,46 @@ class App(QMainWindow):
                 mtime_weight = sortableCellWidget(humanTimeDiff(mtime))
                 mtime_weight.setSortData(mtime.strftime('%Y-%m-%d %H:%M'))
                 self.ui.tableWidget.setItem(0, 1, mtime_weight)
+            self.ui.tableWidget.setRowHidden(
+                self.ui.tableWidget.row(event_widget), not self._fileFilterMatcher(text))
 
-    def resetObjPropsTable(self, keys:str|list|tuple=None):
-        row_count = self.ui.tableWidget_obj.rowCount()
-        for i in range(row_count):
-            item = self.ui.tableWidget_obj.cellWidget(i, 1)
-            key_ = item.text()
-            if keys is not None:
-                if isinstance(keys, str) and key_ == keys or \
-                    isinstance(keys, (tuple, list)) and key_ in keys:
-                    item.needsRemove = True
-            else:
-                item.needsRemove = True
+    def resetObjPropsTable(self, keys=None):
+        self.ui.tableWidget_obj.begin_update(keys)
 
-    def clearObjPropsTable(self, ):
-        row_count = self.ui.tableWidget_obj.rowCount()
-        for i in range(row_count)[::-1]:
-            item = self.ui.tableWidget_obj.cellWidget(i, 1)
-            if item.needsRemove:
-                self.ui.tableWidget_obj.removeRow(i)
+    def clearObjPropsTable(self):
+        for object_id in self.ui.tableWidget_obj.end_update():
+            self.ui.openGLWidget.updateObject(ID=object_id, obj=None)
 
-    def changeObjectProps(self, ):
-        row_count = self.ui.tableWidget_obj.rowCount()
-        for i in range(row_count):
-            key = self.ui.tableWidget_obj.cellWidget(i, 1).text()
-            isShow = self.ui.tableWidget_obj.cellWidget(i, 0).isChecked()
-            if isShow:
-                self.ui.tableWidget_obj.cellWidget(i, 0).setIcon(FIF.VIEW)
-            else:
-                self.ui.tableWidget_obj.cellWidget(i, 0).setIcon(FIF.HIDE)
-            if self.ui.tableWidget_obj.cellWidget(i, 2) is not None:
-                size = self.ui.tableWidget_obj.cellWidget(i, 2).value()
-            else:
-                size = DEFAULT_SIZE
-            props = {
-                'isShow':isShow,
-                'size':size,
-            }
-            self.ui.openGLWidget.setObjectProps(key, props)
+    def changeObjectProps(self):
+        self.ui.tableWidget_obj.apply_properties()
 
     def setObjectProps(self, key, props:dict):
+        """Set properties on an object or every member of a group.
+
+        Nested objects can be addressed by a tuple of dictionary keys or an
+        escaped slash-separated ID, for example ('group1', 'pcd1').
+        """
         try:
-            if key in self._workspace_obj.keys() and \
-                key in self.ui.openGLWidget._objectList.keys():
-                    # valid object
+            if isinstance(key, tuple):
+                return self.ui.tableWidget_obj.set_path_props(key, props)
+            if key in self._workspace_obj:
+                return self.ui.tableWidget_obj.set_path_props((key,), props)
+            if self.ui.tableWidget_obj.set_object_props(str(key), props):
+                return True
+            path = tuple(part.replace('~1', '/').replace('~0', '~') for part in str(key).split('/'))
+            return self.ui.tableWidget_obj.set_path_props(path, props)
+        except Exception as exc:
+            self.popMessage(f'Error setting object properties for {key}', str(exc), 'error')
 
-
-                self.ui.openGLWidget.setObjectProps(key, props)
-                for i in range(self.ui.tableWidget_obj.rowCount()):
-                    item = self.ui.tableWidget_obj.cellWidget(i, 1)
-                    if item.text() == key:
-                        if 'isShow' in props.keys():
-                            tb = self.ui.tableWidget_obj.cellWidget(i, 0)
-                            tb.setChecked(props['isShow'])
-                            tb.setIcon(FIF.VIEW if props['isShow'] else FIF.HIDE)
-                        if 'size' in props.keys():
-                            if self.ui.tableWidget_obj.cellWidget(i, 2) is not None:
-                                self.ui.tableWidget_obj.cellWidget(i, 2).setValue(props['size'])
-                            else:
-                                raise ValueError(f'current objeect {key} do not support "size" key')
-                        else:
-                            raise ValueError(f'Object {key} props must contain "isShow" or "size" keys')
-                        return
-
-        except Exception as e:
-            self.popMessage(f'Error setting object properties for {key}', str(e), 'error')
-
-    def add2ObjPropsTable(self, obj:BaseObject, name:str, colors=None, adjustable=False):
-
-        def add_slider(row_num):
-            sl = Slider(Qt.Orientation.Horizontal, None)
-            # sl.setMaximumSize(150, 24)
-            sl.setMaximumHeight(24)
-            sl.setMaximum(20)
-            sl.setSingleStep(2)
-            sl.setMinimum(1)
-            if adjustable:
-                sl.setValue(int(obj.size) if hasattr(obj, 'size') else DEFAULT_SIZE)
-            else:
-                sl.setValue(DEFAULT_SIZE)
-            sl.setFocusPolicy(Qt.ClickFocus)
-            sl.valueChanged.connect(self.changeObjectProps)
-            self.ui.tableWidget_obj.setCellWidget(row_num, 2, sl)
-
-        def parseColors2grad(colors:tuple|np.ndarray):
-            head = 'qlineargradient(x1:0, y1:0, x2:1, y2:0'
-            end = ')'
-            total = len(colors)
-            if total <=1 : total=2
-            for i in range(len(colors)):
-                color = [int(c*255) for c in colors[i]]
-                head += f', stop:{i/(total-1):.2f} rgb({color[0]}, {color[1]}, {color[2]})'
-            return head + end
-
-        color_str = parseColors2grad(colors)
-        first_color = colors[0]
-        r, g, b = first_color[0]*255, first_color[1]*255, first_color[2]*255
-        luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        font_color = 'black' if luminance > 135 else 'white'
-
-
-        styleSheet = f'''
-            background-color: {color_str};
-            color: {font_color};
-            border-radius: 6px;
-            padding: 2px;
-            margin: 6px;
-            '''
-
-        # print('add2ObjPropsTable:', name)
-        row_count = self.ui.tableWidget_obj.rowCount()
-
-        for i in range(row_count):
-            item = self.ui.tableWidget_obj.cellWidget(i, 1)
-
-            if item.text() == name:
-                # print('find exist name:', name)
-                item.needsRemove = False
-                item.setStyleSheet(styleSheet)
-                if adjustable:
-                    if self.ui.tableWidget_obj.cellWidget(i, 2) is None:
-                        add_slider(i)
-                else:
-                    if self.ui.tableWidget_obj.cellWidget(i, 2) is not None:
-                        self.ui.tableWidget_obj.removeCellWidget(i, 2)
-
-                return
-
-
-        self.ui.tableWidget_obj.insertRow(row_count)
-
-        tt = QLabel(name)
-        tt.setStyleSheet(styleSheet)
-        tt.setFont(font)
-
-        tt.needsRemove = False
-        self.ui.tableWidget_obj.setCellWidget(row_count, 1, tt)
-
-        tb = ToggleToolButton(FIF.VIEW)
-        tb.setChecked(True)
-        tb.toggled.connect(self.changeObjectProps)
-        tb.setMaximumSize(24, 24)
-
-        self.ui.tableWidget_obj.setCellWidget(row_count, 0, tb)
-        if adjustable:
-            add_slider(row_count)
+    def add2ObjPropsTable(self, obj:BaseObject, name:str, colors=None, adjustable=False, path=None, source_path=None):
+        return self.ui.tableWidget_obj.upsert_object(
+            path=(name,) if path is None else path,
+            object_id=name,
+            obj=obj,
+            colors=colors,
+            adjustable=adjustable,
+            source_path=source_path,
+        )
 
     def formatContentInfo(self, obj):
         def esc(value):
@@ -1855,6 +1970,8 @@ class App(QMainWindow):
 
 
     def cellClickedCallback(self, row, col, prow=None, pcol=None):
+        if row < 0 or self.ui.tableWidget.isRowHidden(row):
+            return
         try:
             fullpath = self.ui.tableWidget.item(row, 0).fullpath
         except:
@@ -1873,58 +1990,38 @@ class App(QMainWindow):
 
 
     def setWorkspaceObj(self, obj):
-        self._workspace_obj = obj
-        maxBatch = 0
-        if isinstance(obj, dict):
-            for k, v in self._workspace_obj.items():
-                if self.isSliceable(v):
-                    maxBatch = max(maxBatch, v.shape[0])
-
-        else:
+        if not isinstance(obj, dict):
             raise RuntimeError('setWorkspaceObj(obj): obj must be a dict')
-
+        self._workspace_obj = obj
+        maxBatch = max((v.shape[0] for _, v in iter_object_entries(
+            obj, is_leaf_dict=self._isCameraDictionary) if self.isSliceable(v)), default=0)
         self.ui.spinBox.setDisabled(maxBatch == 0)
-        self.ui.spinBox.setMaximum(maxBatch-1)
-
+        self.ui.spinBox.setMaximum(maxBatch - 1)
         self.workspaceUpdatedSignal.emit(obj)
 
     def isSliceable(self, obj):
-        if hasattr(obj, 'shape') and len(obj.shape) > 2:
-            return True
-        else:
-            return False
+        return hasattr(obj, 'shape') and len(obj.shape) > 2
 
-    def slicefromBatch(self, batch,):
-
+    def slicefromBatch(self, batch):
         try:
-            if self._workspace_obj is not None:
-
-                if isinstance(self._workspace_obj, dict):
-
-                    if batch >= 0:
-                        sliced = {}
-
-                        for k, v in self._workspace_obj.items():
-                            if self.isSliceable(v):
-                                _max_batch = v.shape[0]
-                                op_batch = min(batch, _max_batch-1)
-                                sliced[k] = v[op_batch:op_batch+1]
-                            else:
-                                sliced[k] = v
-
-                        self.loadObj(sliced, setWorkspace=False)
-
-                    else:
-                        self.loadObj(self._workspace_obj, setWorkspace=False)
-
-                else:
-                    raise RuntimeError('slicefromBatch(batch): _workspace_obj must be a dict')
-
-
-        except:
+            if self._workspace_obj is None:
+                return
+            if not isinstance(self._workspace_obj, dict):
+                raise RuntimeError('slicefromBatch(batch): _workspace_obj must be a dict')
+            if batch < 0:
+                sliced = self._workspace_obj
+            else:
+                def slice_object(path, value):
+                    if self.isSliceable(value) and value.shape[0] > 0:
+                        index = min(batch, value.shape[0] - 1)
+                        return value[index:index + 1]
+                    return value
+                sliced = map_object_tree(
+                    self._workspace_obj, slice_object, is_leaf=self._isCameraDictionary)
+            self.loadObj(sliced, setWorkspace=False)
+        except Exception as exc:
             traceback.print_exc()
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            self.popMessage('slice error occurred', str(exc_value), 'error')
+            self.popMessage('slice error occurred', str(exc), 'error')
 
     def resetSliceFunc(self, ):
         self.ui.spinBox.valueChanged.disconnect(self.slicefromBatch)
@@ -2115,7 +2212,7 @@ class App(QMainWindow):
             size=3,
             transform=transform)
 
-    def _addCameraModelObject(self, name, intrinsic, resolution=None, image=None, extrinsic=None, bg_depth=2.0):
+    def _addCameraModelObject(self, name, intrinsic, resolution=None, image=None, extrinsic=None, bg_depth=2.0, path=None):
         camera_model = App._build_camera_model(
             intrinsic=intrinsic,
             resolution=resolution,
@@ -2123,9 +2220,9 @@ class App(QMainWindow):
             extrinsic=extrinsic,
             bg_depth=bg_depth,
             color=themeColor())
-        model_key = f'{name}'
+        model_key = str(name) if path is None else object_key(path)
         self.ui.openGLWidget.updateObject(ID=model_key, obj=camera_model)
-        self.add2ObjPropsTable(camera_model, model_key, camera_model.mainColors, adjustable=True)
+        self.add2ObjPropsTable(camera_model, model_key, camera_model.mainColors, adjustable=True, path=path)
 
 
     @staticmethod
@@ -2243,7 +2340,7 @@ class App(QMainWindow):
             'config': config,
         }
 
-    def _loadCameraCalibrationObject(self, name: str, entry: dict):
+    def _loadCameraCalibrationObject(self, name: str, entry: dict, path=None):
         camera_entry = self._normalizeCameraCalibrationEntry(name, entry)
         if camera_entry is None:
             return
@@ -2254,22 +2351,25 @@ class App(QMainWindow):
         image = camera_entry['image']
         bg_depth = camera_entry['bg_depth']
 
-        self.ui.openGLWidget.addCameraConfig(name, camera_entry['config'])
+        camera_key = name if path is None else object_key(path)
+        self.ui.openGLWidget.addCameraConfig(camera_key, camera_entry['config'])
         self._addCameraModelObject(
             name,
             intrinsic=intrinsic,
             resolution=resolution,
             image=image,
             extrinsic=extrinsic,
-            bg_depth=bg_depth / 10.0)
+            bg_depth=bg_depth / 10.0, path=path)
 
         if image is not None:
             quad_mesh = App._build_textured_background_quad(image, intrinsic, bg_depth=bg_depth)
             quad_mesh.apply_transform(self._cameraExtrinsicToWorldTransform(extrinsic))
             _v, _k, _c, _isadj = dataParser.parseTrimesh(f'{name}_bg', quad_mesh, cm=self.colormanager)
             if _v:
-                self.ui.openGLWidget.updateObject(ID=_k, obj=_v)
-                self.add2ObjPropsTable(_v, _k, _v.mainColors, _isadj)
+                bg_path = (f'{name}_bg',) if path is None else path[:-1] + (f'{path[-1]}_bg',)
+                bg_key = object_key(bg_path)
+                self.ui.openGLWidget.updateObject(ID=bg_key, obj=_v)
+                self.add2ObjPropsTable(_v, bg_key, _v.mainColors, _isadj, path=bg_path, source_path=path)
 
     def _applyCameraCalibrationEntry(self, mode: str, value, isAnimated=True):
         glw = self.ui.openGLWidget
@@ -2328,87 +2428,60 @@ class App(QMainWindow):
             self.popMessage('Invalid camera calibration', str(exc), 'warning')
 
 
+    @staticmethod
+    def _isCameraDictionary(name, value):
+        # A group whose name contains "camera" remains a normal group.
+        return (isinstance(value, dict) and 'camera' in name.lower()
+                and any(App._matchCameraCalibrationKey(key) == 'intrinsic' for key in value))
+
+    def _loadObjectTree(self, obj, keys=None):
+        if not isinstance(obj, dict):
+            raise ValueError(f'Unsupported object type: {type(obj)}')
+        selected = obj if keys is None else {k: v for k, v in obj.items() if k in keys}
+        for path, value in iter_object_entries(selected, is_leaf_dict=self._isCameraDictionary):
+            name = str(path[-1])
+            object_id = object_key(path)
+            try:
+                if is_mesh_dict(value):
+                    parsed, _, colors, adjustable = dataParser.parseDict(name, value)
+                elif self._isCameraDictionary(name, value):
+                    self._loadCameraCalibrationObject(name, value, path=path)
+                    continue
+                elif isinstance(value, trimesh.parent.Geometry3D):
+                    parsed, _, colors, adjustable = dataParser.parseTrimesh(name, value, cm=self.colormanager)
+                elif hasattr(value, 'shape'):
+                    parsed, _, colors, adjustable = dataParser.parseArray(
+                        name, value, cm=self.colormanager,
+                        arrow=self.ui.checkBox_arrow.isChecked(),
+                        **self._getArrowParseSettings(),
+                    )
+                else:
+                    # Metadata, empty groups, and unsupported values are harmless.
+                    continue
+                if parsed is not None:
+                    self.ui.openGLWidget.updateObject(ID=object_id, obj=parsed)
+                    self.add2ObjPropsTable(parsed, object_id, colors, adjustable, path=path)
+            except Exception as exc:
+                traceback.print_exc()
+                self.popMessage(f'object load error: {object_id}', str(exc), 'warning')
+
     def loadObj(self, data:str|dict|list[str]|tuple[str], extName='', setWorkspace=True, **kwargs):
-
-
         self.resetObjPropsTable()
         self.colormanager.reset()
         self.ui.openGLWidget.reset()
-
-
         try:
-
-            # load file from multi source
             obj = dataParser.loadFromAny(data, extName)
-
-            # store raw obj to workspace_obj
             if setWorkspace:
                 self.resetSliceFunc()
                 self.setWorkspaceObj(obj)
-
-            info = self.formatContentInfo(obj)
-            self.ui.label_info.setHtml(info)
-
-
-            if isinstance(obj, dict):
-
-                for k, v in obj.items():
-
-                    try:
-
-                        k = str(k)
-
-
-
-                        if isinstance(v, dict):
-                            if 'camera' in k.lower():
-                                '''
-                                process camera calibration data
-                                *camera*:
-                                    |--intrinsic: 3x3 matrix, required.
-                                    |--extrinsic: 4x4 matrix, optional, default to identity matrix if not provided.
-                                    |--resolution: (height, width) array, optional; inferred from image shape or 2*cy, 2*cx when omitted.
-                                    |--image: (H, W, 3) array, will be used as camera background with low priority than resolution+intrinsic+extrinsic.
-                                If calibration is invalid, pop message and skip the camera.
-                                '''
-                                self._loadCameraCalibrationObject(k, v)
-                                continue
-
-                            else:
-                                _v, _k, _c, _isadj = dataParser.parseDict(k, v)
-
-                        elif isinstance(v, (trimesh.parent.Geometry3D)):
-                            _v, _k, _c, _isadj = dataParser.parseTrimesh(k, v, cm=self.colormanager)
-
-                        elif hasattr(v, 'shape'):
-                            _v, _k, _c, _isadj = dataParser.parseArray(
-                                k,
-                                v,
-                                cm=self.colormanager,
-                                arrow=self.ui.checkBox_arrow.isChecked(),
-                                **self._getArrowParseSettings(),
-                            )
-
-
-                        if _v:
-                            self.ui.openGLWidget.updateObject(ID=_k, obj=_v)
-                            self.add2ObjPropsTable(_v, _k, _v.mainColors, _isadj)
-
-                    except:
-                        traceback.print_exc()
-                        exc_type, exc_value, exc_traceback = sys.exc_info()
-                        self.popMessage(f'object load error: {k}', str(exc_value), 'warning')
-
-            else:
-                raise ValueError(f'Unsupported object type: {type(obj)}')
-
-        except:
+            self.ui.label_info.setHtml(self.formatContentInfo(obj))
+            self._loadObjectTree(obj)
+        except Exception as exc:
             traceback.print_exc()
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            self.popMessage('file load error', str(exc_value), 'error')
-
-        self.clearObjPropsTable()
-        self.changeObjectProps()
+            self.popMessage('file load error', str(exc), 'error')
+        finally:
+            self.clearObjPropsTable()
+            self.changeObjectProps()
 
     def mergeObj(self, data:str|dict|list[str]|tuple[str], extName='', setWorkspace=True, path=''):
         '''
@@ -2449,174 +2522,27 @@ class App(QMainWindow):
         obj.update(rnnewobj)
         self._loadObjUpdate(obj, keys=list(rnnewobj.keys()))
 
-    # Deprecated
-    def _loadObj_Thread(self, fullpath:str|dict|list[str]|tuple[str], extName='', setWorkspace=True):
-
-
-        def _inThread(fn, executor:ThreadPoolExecutor):
-            future = executor.submit(fn)
-            self.progressRing.start()
-            while not future.done():
-                QApplication.processEvents()
-
-            self.progressRing.stop()
-            return future.result()
-
-        def _workFunc(fullpath, extName):
-            results = []
-            obj = dataParser.loadFromAny(fullpath, extName)
-            if isinstance(obj, dict):
-
-                for k, v in obj.items():
-                    k = str(k)
-
-                    if isinstance(v, dict):
-                        _v, _k, _c, _isadj = dataParser.parseDict(k, v)
-
-                    elif isinstance(v, (trimesh.parent.Geometry3D)):
-                        _v, _k, _c, _isadj = dataParser.parseTrimesh(k, v, cm=self.colormanager)
-
-                    elif hasattr(v, 'shape'):
-                        _v, _k, _c, _isadj = dataParser.parseArray(
-                            k,
-                            v,
-                            cm=self.colormanager,
-                            arrow=self.ui.checkBox_arrow.isChecked(),
-                            **self._getArrowParseSettings(),
-                        )
-
-                    if _v:
-                        results.append((_k, _v, _v.mainColors, _isadj))
-
-
-            return obj, results
-
-        try:
-            t = time.time()
-            with ThreadPoolExecutor() as executor:
-            # load file from multi source
-                print('construct time', time.time() - t)
-                obj, results = _inThread(lambda: _workFunc(fullpath, extName), executor)
-
-            obj, results = _workFunc(fullpath, extName)
-
-            print('load time', time.time() - t)
-
-            self.resetObjPropsTable()
-            self.colormanager.reset()
-            self.ui.openGLWidget.reset()
-
-            # store raw obj to workspace_obj
-            if setWorkspace:
-                self.resetSliceFunc()
-                self.setWorkspaceObj(obj)
-
-            info = self.formatContentInfo(obj)
-            self.ui.label_info.setHtml(info)
-
-            for _k, _v, _c, _isadj in results:
-                self.ui.openGLWidget.updateObject(ID=_k, obj=_v)
-                self.add2ObjPropsTable(_v, _k, _v.mainColors, _isadj)
-
-        except:
-            traceback.print_exc()
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            self.popMessage('file load error', str(exc_value), 'error')
-
-        self.clearObjPropsTable()
-        self.changeObjectProps()
-        rnnewobj = {}
-        newobj = dataParser.loadFromAny(fullpath, '')
-        baseName = os.path.basename(fullpath)
-        fileName, ext = os.path.splitext(baseName)
-        for k, v in newobj.items():
-            rnnewobj[f'{fileName}.{k}'] = v
-        obj = self.getWorkspaceObj()
-        obj.update(rnnewobj)
-        self._loadObjUpdate(obj, keys=list(rnnewobj.keys()))
+    # Deprecated: keep this entry point consistent with the recursive loader.
+    def _loadObj_Thread(self, fullpath, extName='', setWorkspace=True):
+        self.loadObj(fullpath, extName=extName, setWorkspace=setWorkspace)
 
     def _loadObjUpdate(self, fullpath:str|dict|list[str]|tuple[str], keys:list, extName='', setWorkspace=True):
-
-
         self.resetObjPropsTable(keys=keys)
-        _delete = []
         try:
-
-            # load file from multi source
             obj = dataParser.loadFromAny(fullpath, extName)
-
-
-
-
-
-            if isinstance(obj, dict):
-
-                for k, v in obj.items():
-
-                    try:
-
-                        k = str(k)
-                        if keys is not None and k not in keys:
-                            continue
-
-                        if v is None:
-                            self.ui.openGLWidget.updateObject(ID=k, obj=None)
-                            _delete.append(k)
-                            continue
-
-                        if isinstance(v, dict):
-                            if 'camera' in k.lower():
-                                self._loadCameraCalibrationObject(k, v)
-                                continue
-
-                            else:
-                                _v, _k, _c, _isadj = dataParser.parseDict(k, v)
-
-                        elif isinstance(v, (trimesh.parent.Geometry3D)):
-                            _v, _k, _c, _isadj = dataParser.parseTrimesh(k, v, cm=self.colormanager)
-
-                        elif hasattr(v, 'shape'):
-                            _v, _k, _c, _isadj = dataParser.parseArray(
-                                k,
-                                v,
-                                cm=self.colormanager,
-                                arrow=self.ui.checkBox_arrow.isChecked(),
-                                **self._getArrowParseSettings(),
-                            )
-
-                        if _v:
-                            self.ui.openGLWidget.updateObject(ID=_k, obj=_v)
-                            self.add2ObjPropsTable(_v, _k, _v.mainColors, _isadj)
-
-                    except:
-                        traceback.print_exc()
-                        exc_type, exc_value, exc_traceback = sys.exc_info()
-                        self.popMessage(f'object load error: {k}', str(exc_value), 'warning')
-
-            else:
-                raise ValueError(f'Unsupported object type: {type(obj)}')
-
-            # delete keys
-            for k in _delete:
-                if k in obj.keys():
-                    obj.pop(k)
-
-            info = self.formatContentInfo(obj)
-            self.ui.label_info.setHtml(info)
-
-            # store raw obj to workspace_obj
+            # Replacing/removing a group also removes all of its old descendants.
+            self._loadObjectTree(obj, keys=keys)
+            obj = {k: v for k, v in obj.items() if v is not None or (keys is not None and k not in keys)}
+            self.ui.label_info.setHtml(self.formatContentInfo(obj))
             if setWorkspace:
                 self.resetSliceFunc()
                 self.setWorkspaceObj(obj)
-
-
-        except:
+        except Exception as exc:
             traceback.print_exc()
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            self.popMessage('file load error', str(exc_value), 'error')
-
-        self.clearObjPropsTable()
-        self.changeObjectProps()
+            self.popMessage('file load error', str(exc), 'error')
+        finally:
+            self.clearObjPropsTable()
+            self.changeObjectProps()
 
     def _mergeFiletoScene(self,):
 
@@ -2640,6 +2566,10 @@ class App(QMainWindow):
         - transform: A 4x4 transformation matrix.
         """
 
+        if isinstance(ID, tuple):
+            ID = object_key(ID)
+        elif ID in self._workspace_obj:
+            ID = object_key((ID,))
         self.ui.openGLWidget.setObjTransform(ID, transform)
         self.ui.openGLWidget.update()
 
@@ -2647,8 +2577,10 @@ class App(QMainWindow):
     def backendExeGLCallback(self, func, kwargs):
         getattr(self.ui.openGLWidget, func)(**kwargs)
 
+    @Slot(str, dict)
     def backendExeUICallback(self, func, kwargs):
-        getattr(self, func)(**kwargs)
+        if not getattr(self, '_closePending', False):
+            getattr(self, func)(**kwargs)
 
 
     def openScript(self, fullpath=None):
@@ -2800,12 +2732,25 @@ class App(QMainWindow):
         w.show()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not getattr(self, '_closePending', False):
+            self._closePending = True
+            self.saveSettings()
+            self.remoteUI._passwordRefreshTimer.stop()
+            self.backendSFTP.requestStop()
+            self.backendSFTPThread.requestInterruption()
+            self.sftpShutdownSignal.emit()
+            if hasattr(self, 'backendCheckVersionThread'):
+                self.backendCheckVersionThread.quit()
+            self.setEnabled(False)
 
-        self.saveSettings()
-
-        self.backendSFTPThread.quit()
-        self.backendSFTPThread.wait(200)
-        self.backendSFTPThread.terminate()
+        threads = [self.backendSFTPThread]
+        if hasattr(self, 'backendCheckVersionThread'):
+            threads.append(self.backendCheckVersionThread)
+        if any(thread.isRunning() for thread in threads):
+            # Keep the GUI alive while bounded network work exits normally.
+            event.ignore()
+            QTimer.singleShot(50, self.close)
+            return
 
         self.resetScriptNamespace()
         self.fileDetailUI.close()
@@ -2834,23 +2779,14 @@ class App(QMainWindow):
         self.statusbar.setHidden(hidden)
 
     def resizeEvent(self, event: QCloseEvent) -> None:
-        # self.windowBlocker.resize(self.size())
-
-        self.ui.tool.setFixedWidth(TOOL_UI_WIDTH)
-        self.ui.tool.setFixedHeight(self.height() - PROGBAR_HEIGHT)
-
-
-        current_height = self.console.height()
-        self.console.setGeometry(TOOL_UI_WIDTH+30, self.height()-current_height-PROGBAR_HEIGHT+5, self.width()-TOOL_UI_WIDTH-45, min(current_height, self.height()-PROGBAR_HEIGHT))
-
-        self.dragWidget1.setGeometry(15, 15, (self.width()/2)-22, self.height() -30)
-        self.dragWidget2.setGeometry((self.width()/2)+7, 15, (self.width()/2)-22, self.height() -30)
-        self.dragWidget3.setGeometry(15, 15, self.width()-30, self.height() -30)
-
-        self.statusbar.setGeometry(0, self.height()-self.statusbar.height(), self.width(), self.statusbar.height())
-
-        # self.progressRing.move(self.width()-self.progressRing.width()-PROGBAR_HEIGHT, self.height()-self.progressRing.height()-PROGBAR_HEIGHT)
-
+        self._layoutToolPanel()
+        if hasattr(self, 'dragWidget1'):
+            half = self.width() // 2
+            self.dragWidget1.setGeometry(15, 15, half - 22, self.height() - 30)
+            self.dragWidget2.setGeometry(half + 7, 15, half - 22, self.height() - 30)
+            self.dragWidget3.setGeometry(15, 15, self.width() - 30, self.height() - 30)
+        if hasattr(self, 'statusbar'):
+            self.statusbar.setGeometry(0, self.height() - self.statusbar.height(), self.width(), self.statusbar.height())
         return super().resizeEvent(event)
 
     def serverConnected(self, ):
@@ -3206,8 +3142,8 @@ class App(QMainWindow):
     def versionCheckedCallback(self, data:dict):
 
         self.backendCheckVersionThread.quit()
-        self.backendCheckVersionThread.wait(200)
-        self.backendCheckVersionThread.terminate()
+        if getattr(self, '_closePending', False):
+            return
 
         if "error" in data:
             print(f"Check Github failed: {data['error']}")

@@ -22,7 +22,7 @@ from ui.ui_remote_ui import Ui_RemoteWidget
 from ui.dragDropWidget import DragDropWidget
 from ui.statusBar import StatusBar
 import pickle
-from backend import backendCheckVersion, backendSFTP
+from backend import backendCheckVersion, backendSFTP, normalize_endpoint
 import datetime
 import traceback
 from ui.windowBlocker import windowBlocker
@@ -38,7 +38,6 @@ from concurrent.futures import ThreadPoolExecutor
 from tools.getTime import humanTimeDiff
 from tools.objectTree import is_mesh_dict, iter_object_entries, map_object_tree, object_key
 from tools.fileFilter import compile_filename_filter
-from tools.sshCredentials import PasswordStoreError, SSHPasswordStore, normalize_endpoint
 from ui.objectTreeWidget import ObjectTreeWidget
 from ui.panelControls import PanelSplitter, PanelWidthHandle, FileFilterBar, configure_panel_scrolling
 import importlib
@@ -139,9 +138,8 @@ class RemoteUI(QDialog):
     closedSignal = Signal()
     showSiganl = Signal()
     executeSignal = Signal(str, dict)
-    credentialRequestSignal = Signal(str, dict)
 
-    def __init__(self, parent:QWidget=None, passwordStore=None) -> None:
+    def __init__(self, parent:QWidget=None) -> None:
         super().__init__(parent,)
         self.ui = Ui_RemoteWidget()
         self.ui.setupUi(self)
@@ -174,92 +172,20 @@ class RemoteUI(QDialog):
         self.ui.pushButton_refresh.setDisabled(True)
 
         self.configPath = os.path.join(DEFAULT_WORKSPACE, 'ssh.config')
-        self.passwordStore = passwordStore if passwordStore is not None else SSHPasswordStore()
         self._connecting = False
-        self._credentialRequestId = 0
-        password_row = QHBoxLayout()
-        self.passwordStatusLabel = BodyLabel(self)
-        self.passwordStatusLabel.setWordWrap(True)
-        self.forgetPasswordButton = PushButton('Forget Password', self)
-        self.forgetPasswordButton.setEnabled(False)
-        password_row.addWidget(self.passwordStatusLabel, 1)
-        password_row.addWidget(self.forgetPasswordButton)
-        self.ui.verticalLayout.insertLayout(2, password_row)
-        self.forgetPasswordButton.clicked.connect(self.forgetPassword)
-        self.ui.lineEdit_passwd.setToolTip('Leave blank to use the saved password. A new password replaces it only after a successful connection.')
-        self._passwordRefreshTimer = QTimer(self)
-        self._passwordRefreshTimer.setSingleShot(True)
-        self._passwordRefreshTimer.setInterval(150)
-        self._passwordRefreshTimer.timeout.connect(self.refreshSavedPassword)
         for field in (self.ui.lineEdit_host, self.ui.lineEdit_port, self.ui.lineEdit_username):
-            field.textChanged.connect(lambda _text: self._passwordRefreshTimer.start())
             field.textEdited.connect(lambda _text: self.ui.lineEdit_passwd.clear())
-        self.refreshSavedPassword()
-
-    def _requestCredentialStatus(self, action):
-        if self._connecting:
-            return
-        try:
-            host, port, username = normalize_endpoint(self.ui.lineEdit_host.text(),
-                                                      self.ui.lineEdit_port.text(),
-                                                      self.ui.lineEdit_username.text())
-        except ValueError:
-            self._credentialRequestId += 1
-            self.passwordStatusLabel.setText('Enter the server and username')
-            self.forgetPasswordButton.setEnabled(False)
-            self.ui.lineEdit_passwd.setPlaceholderText('Password')
-            return
-        self._credentialRequestId += 1
-        self.passwordStatusLabel.setText('Checking saved password...' if action == 'check' else 'Forgetting saved password...')
-        self.forgetPasswordButton.setEnabled(False)
-        self.credentialRequestSignal.emit(action, {
-            'host': host, 'port': port, 'username': username, 'request_id': self._credentialRequestId})
-
-    def refreshSavedPassword(self):
-        # All file access, encryption and lock acquisition belongs to the worker.
-        self._requestCredentialStatus('check')
-
-    @Slot(dict)
-    def applyCredentialStatus(self, response):
-        if response['request_id'] != self._credentialRequestId or self._connecting:
-            return
-        try:
-            current = normalize_endpoint(self.ui.lineEdit_host.text(), self.ui.lineEdit_port.text(),
-                                         self.ui.lineEdit_username.text())
-        except ValueError:
-            return
-        if current != (response['host'], response['port'], response['username']):
-            return
-        saved = response['saved']
-        error = response['error']
-        message = ('Saved passwords unavailable; enter password manually' if error else
-                   'Saved password available' if saved else 'Password saved after a successful connection')
-        self.passwordStatusLabel.setText(message)
-        self.passwordStatusLabel.setToolTip(error or message)
-        self.forgetPasswordButton.setEnabled(saved)
-        self.ui.lineEdit_passwd.setPlaceholderText('Saved password (leave blank to use)' if saved else 'Password')
-        if error and response['action'] == 'forget':
-            self.showInfo({'title': 'Saved Password', 'message': error, 'mtype': 'warning'})
-
-    def forgetPassword(self):
-        self.ui.lineEdit_passwd.clear()
-        self._requestCredentialStatus('forget')
 
     def setConnectionPending(self, pending):
         self._connecting = pending
-        if pending:
-            self._passwordRefreshTimer.stop()
-            self._credentialRequestId += 1
         for field in (self.ui.lineEdit_host, self.ui.lineEdit_port, self.ui.lineEdit_username,
                       self.ui.lineEdit_passwd, self.ui.pushButton_connect):
             field.setEnabled(not pending)
-        self.forgetPasswordButton.setEnabled(False)
         self.ui.pushButton_connect.setText('Connecting...' if pending else 'Connect Server')
 
     @Slot()
     def connectionFinished(self):
         self.setConnectionPending(False)
-        self.refreshSavedPassword()
 
     def bytestoReadable(self, n):
         symbols = ('K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y')
@@ -293,7 +219,6 @@ class RemoteUI(QDialog):
             print('loadSettings error, using default settings')
             traceback.print_exc()
         self.ui.lineEdit_passwd.clear()
-        self.refreshSavedPassword()
 
     def saveSettings(self, ):
 
@@ -322,6 +247,9 @@ class RemoteUI(QDialog):
                                                       self.ui.lineEdit_username.text())
         except ValueError:
             self.showInfo({'title': 'SSH Connection', 'message': 'Enter a host, a port between 1 and 65535, and a username.', 'mtype': 'warning'})
+            return
+        if not self.ui.lineEdit_passwd.text():
+            self.showInfo({'title': 'SSH Connection', 'message': 'Enter the SSH password for this server and username.', 'mtype': 'warning'})
             return
         self.saveSettings()
         self.setConnectionPending(True)
@@ -446,7 +374,6 @@ class RemoteUI(QDialog):
 
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        self._passwordRefreshTimer.stop()
         self.ui.lineEdit_passwd.clear()
         self.closedSignal.emit()
         return super().closeEvent(event)
@@ -1303,10 +1230,8 @@ class App(QMainWindow):
         self.sftpShutdownSignal.connect(self.backendSFTP.shutdown, Qt.QueuedConnection)
         self.backendSFTP.shutdownFinished.connect(self.backendSFTPThread.quit, Qt.DirectConnection)
 
-        self.remoteUI = RemoteUI(passwordStore=self.backendSFTP.passwordStore)
+        self.remoteUI = RemoteUI()
         self.remoteUI.executeSignal.connect(self.backendSFTP.run, Qt.QueuedConnection)
-        self.remoteUI.credentialRequestSignal.connect(self.backendSFTP.credentialsRequest, Qt.QueuedConnection)
-        self.backendSFTP.credentialStatusSignal.connect(self.remoteUI.applyCredentialStatus, Qt.QueuedConnection)
         self.backendSFTP.connectionFinishedSignal.connect(self.remoteUI.connectionFinished)
         self.sftpSignal.connect(self.backendSFTP.run, Qt.QueuedConnection)
         self.backendSFTP.infoSignal.connect(self.popMessage)
@@ -2735,7 +2660,6 @@ class App(QMainWindow):
         if not getattr(self, '_closePending', False):
             self._closePending = True
             self.saveSettings()
-            self.remoteUI._passwordRefreshTimer.stop()
             self.backendSFTP.requestStop()
             self.backendSFTPThread.requestInterruption()
             self.sftpShutdownSignal.emit()

@@ -26,13 +26,9 @@ There are two methods to launch Batch3D:
 1. Click the "Remote Folder" button and enter the server’s IP address, username, password, and other information.
 2. Batch3D will connect to the server and download files for viewing.
 
-After a successful SSH/SFTP connection, Batch3D automatically encrypts and saves the password. For the same host, port and username, leave the password field blank and click **Connect Server** next time. A manually entered replacement is saved only after a successful connection. **Forget Password** removes only the selected account's password. Rejected saved passwords prompt for manual entry; network errors keep them intact.
-
-Portable storage uses Fernet from `cryptography` with an automatically generated random key, without an OS credential manager or manual SSH key generation. The encryption key `ssh.key` lives in the application root, beside `Batch3D.py` when running from source or beside the packaged executable, independently of the working directory. The encrypted passwords `ssh-passwords.enc` and server public keys `known_hosts` remain under `~/.batch3d/`. An existing `~/.batch3d/ssh.key` is copied to the application root on first use; the previous copy is retained and an existing root key is never overwritten. The regular `ssh.config` contains no password. `~` refers to the user's home directory on Windows, macOS and Linux.
+Enter the password for each SSH/SFTP connection. Batch3D does not save or retrieve passwords; `ssh.config` stores only the server, port, username and remote folder.
 
 The first successful manual password login trusts and records the server's identity. Later connections verify it before sending a password. A changed host key blocks the connection: verify the change with the administrator before updating `~/.batch3d/known_hosts` or your SSH `known_hosts` file.
-
-Anyone who obtains both the key and the encrypted vault can decrypt the passwords. Keep these files out of repositories and installation packages. New directories/files use 0700/0600 permissions on POSIX. If the key is lost, restore the original `ssh.key` to the application root; to intentionally reset all saved passwords, remove `~/.batch3d/ssh-passwords.enc` and reconnect. Missing keys or damaged ciphertext never trigger an automatic overwrite.
 
 ## How to Save Viewable Data
 

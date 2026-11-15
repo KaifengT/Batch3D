@@ -10,8 +10,20 @@ import io
 import trimesh
 import shutil
 import threading
+from pathlib import Path
 from tools.checkRelease import checkReleaseonGithub
-from tools.sshCredentials import PasswordStoreError, SSHPasswordStore, normalize_endpoint
+
+
+def normalize_endpoint(host, port, username):
+    host = host.strip().lower()
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    username = username.strip()
+    port = int(port)
+    if not host or not username or not 1 <= port <= 65535:
+        raise ValueError('Enter a host, a port between 1 and 65535, and a username.')
+    return host, port, username
+
 
 def remove_left(s:str, sub:str):
     if s.startswith(sub):
@@ -53,16 +65,14 @@ class backendSFTP(QObject):
     started = Signal()
     finished = Signal()
     connectionFinishedSignal = Signal()
-    credentialStatusSignal = Signal(dict)
     shutdownFinished = Signal()
 
-    def __init__(self, parent = None, cacheDir='./cache', passwordStore=None, ioTimeout=15) -> None:
+    def __init__(self, parent = None, cacheDir='./cache', ioTimeout=15) -> None:
         super().__init__(parent)
 
         self.quitFlag = False
         self.currentDir = '/'
         self.localCacheDir = cacheDir
-        self.passwordStore = passwordStore if passwordStore is not None else SSHPasswordStore()
         
         self._downloadCancelEvent = threading.Event()
         self._stopEvent = threading.Event()
@@ -76,21 +86,6 @@ class backendSFTP(QObject):
 
     def quitLoop(self):
         self.requestStop()
-
-    @Slot(str, dict)
-    def credentialsRequest(self, action, request):
-        if self._stopEvent.is_set():
-            return
-        response = dict(request)
-        response.update(action=action, saved=False, error='')
-        try:
-            endpoint = normalize_endpoint(request['host'], request['port'], request['username'])
-            if action == 'forget':
-                self.passwordStore.delete_password(*endpoint)
-            response['saved'] = self.passwordStore.has_password(*endpoint)
-        except (PasswordStoreError, ValueError) as error:
-            response['error'] = str(error)
-        self.credentialStatusSignal.emit(response)
 
     @Slot()
     def shutdown(self):
@@ -143,19 +138,15 @@ class backendSFTP(QObject):
         import paramiko
 
         client = None
-        using_saved_password = False
         try:
             self._checkDownloadCancel()
             host, port, username = normalize_endpoint(host, port, username)
-            if not passwd:
-                passwd = self.passwordStore.load_password(host, port, username)
-                using_saved_password = bool(passwd)
             if not passwd:
                 raise ValueError('Enter the SSH password for this server and username.')
 
             client = paramiko.SSHClient()
             client.load_system_host_keys()
-            known_hosts = self.passwordStore.known_hosts_path
+            known_hosts = Path.home() / '.batch3d' / 'known_hosts'
             if known_hosts.exists():
                 client.load_host_keys(str(known_hosts))
 
@@ -163,10 +154,6 @@ class backendSFTP(QObject):
                 learned = False
 
                 def missing_host_key(policy, ssh_client, hostname, key):
-                    # A cached password must never be sent to an unknown server.
-                    if using_saved_password:
-                        raise paramiko.SSHException(
-                            'Server identity is not saved. Enter the password manually to trust this server again.')
                     ssh_client.get_host_keys().add(hostname, key.get_name(), key)
                     policy.learned = True
 
@@ -178,34 +165,18 @@ class backendSFTP(QObject):
                                timeout=10, banner_timeout=10, auth_timeout=15, channel_timeout=self.ioTimeout)
                 self._checkDownloadCancel()
                 sftp = self._openSFTP(client)
-            except paramiko.AuthenticationException:
-                if using_saved_password:
-                    try:
-                        self.passwordStore.delete_password(host, port, username)
-                    except PasswordStoreError:
-                        self.infoSignal.emit('Saved Password', 'Could not remove the expired password. Enter the current password manually.', 'warning')
-                    self.infoSignal.emit('Saved Password Rejected', 'Enter the current password and connect again.', 'warning')
-                raise
             except paramiko.BadHostKeyException:
                 raise paramiko.SSHException(
                     'SSH server identity has changed. Connection blocked before sending the password. '
                     'Verify the server with its administrator and update ~/.batch3d/known_hosts or your SSH known_hosts file.') from None
 
-            # Trust the first successful manual login; later logins verify this key
-            # before password authentication. No SSH key generation is required.
-            can_save_password = True
+            # Record the server's public key after a successful manual login.
             if policy.learned:
                 try:
                     known_hosts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     client.save_host_keys(str(known_hosts))
                 except OSError:
-                    can_save_password = False
-                    self.infoSignal.emit('Password Not Saved', 'Could not save the SSH server identity. Check the ~/.batch3d folder permissions.', 'warning')
-            if can_save_password:
-                try:
-                    self.passwordStore.save_password(host, port, username, passwd)
-                except PasswordStoreError as error:
-                    self.infoSignal.emit('Password Not Saved', str(error), 'warning')
+                    self.infoSignal.emit('Server Identity Not Saved', 'Could not save the SSH server identity. Check the ~/.batch3d folder permissions.', 'warning')
 
             client.get_transport().set_keepalive(5)
             old_client = getattr(self, 'sshClient', None)

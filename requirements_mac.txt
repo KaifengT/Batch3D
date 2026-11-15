@@ -8,6 +8,5 @@ PySide6_Fluent_Widgets==1.11.0
 PyOpenGL==3.1.9
 PyOpenGL-accelerate==3.1.9
 paramiko
-cryptography>=41
 natsort
 freetype-py

@@ -144,6 +144,14 @@ class colorManager:
 
 
 
+def _is_valid_gl_context(context):
+    """Qt wrappers can outlive the C++ context they refer to."""
+    try:
+        return isinstance(context, QOpenGLContext) and context.isValid()
+    except RuntimeError:
+        return False
+
+
 class VAOManager:
     '''
     Manages the Vertex Array Object (VAO) and its associated Vertex Buffer Objects (VBOs) and Element Buffer Object (EBO).
@@ -168,6 +176,7 @@ class VAOManager:
         if self._vaoid != 0:
             return self._vaoid
         self._vaoid = glGenVertexArrays(1)
+        self._context = QOpenGLContext.currentContext()
         return self._vaoid
     
     def bind(self, ):
@@ -185,29 +194,32 @@ class VAOManager:
         '''
         glBindVertexArray(0)
 
-    def cleanup(self, ):
-        '''
-        Cleanup the VAOManager by deleting the VAO, VBOs, and EBO.
-        '''
-        for vbo in self._vboids.values():
+    def cleanup(self):
+        """Delete only in the creating context; finalizers never switch it."""
+        owner_valid = _is_valid_gl_context(self._context)
+        if owner_valid and self._context != QOpenGLContext.currentContext():
+            # Keep the names for an explicit cleanup with the owner current.
+            return
+
+        vboids = list(self._vboids.values())
+        eboid, vaoid = self._eboid, self._vaoid
+        self._vboids.clear()
+        self._eboid = self._vaoid = 0
+        self._eboLen = self._len = 0
+        self._context = None
+        if not owner_valid:
+            # A destroyed context's numeric names can belong to unrelated
+            # objects in the current context. Forget them without GL calls.
+            return
+
+        for vbo in vboids:
             if vbo != 0:
                 glDeleteBuffers(1, [vbo])
-                # print(f'VBO {vbo} deleted!')
+        if eboid != 0:
+            glDeleteBuffers(1, [eboid])
+        if vaoid != 0:
+            glDeleteVertexArrays(1, [vaoid])
 
-        if self._eboid != 0:
-            glDeleteBuffers(1, [self._eboid])
-            # print(f'EBO {self._eboid} deleted!')
-            self._eboid = 0
-            self._eboLen = 0
-            
-        if self._vaoid != 0:
-            glDeleteVertexArrays(1, [self._vaoid])
-            # print(f'VAO {self._vaoid} deleted!')
-            self._vaoid = 0    
-
-        self._len = 0
-        self._vboids.clear()
-        
 
     @staticmethod
     def _createVBO(data:np.ndarray):
@@ -336,6 +348,9 @@ class VAOManager:
 class BaseObject:
     def __init__(self):
         self.vao = VAOManager()
+        self._context = None
+        self._rt_revision = [0, 0, 0]
+        self._rt_on_change = None
         self.__renderType = GL_POINTS
         
 
@@ -418,7 +433,22 @@ class BaseObject:
             key (str): The property key to set.
             value: The value to set for the property.
         '''
+        if key in ('rt_material', 'rt_material_source'):
+            from .raytracing import validate_material
+            value = validate_material(value)
+        previous = self.__props.get(key)
         self.__props.update({key:value})
+        try:
+            unchanged = np.array_equal(previous, value)
+        except (TypeError, ValueError):
+            unchanged = False
+        if not unchanged:
+            if key in ('transform', 'isShow', 'canvas2dAutoHidden'):
+                self._rt_revision[1] += 1
+            elif key in ('rt_material', 'rt_material_source'):
+                self._rt_revision[2] += 1
+            if self._rt_on_change is not None:
+                self._rt_on_change()
 
     def setMultiProp(self, props:dict):
         '''
@@ -426,7 +456,20 @@ class BaseObject:
         Args:
             props (dict): A dictionary of properties to set.
         '''
-        self.__props.update(props)
+        # Use the same validation and invalidation path for bulk updates.
+        for key, value in props.items():
+            self.setProp(key, value)
+
+    @property
+    def rt_revision(self):
+        """Geometry, instance and material versions used by the optional renderer."""
+        return tuple(self._rt_revision)
+
+    def markRTGeometryDirty(self):
+        """Notify the renderer after changing vertex/index arrays in place."""
+        self._rt_revision[0] += 1
+        if self._rt_on_change is not None:
+            self._rt_on_change()
 
     def getProp(self, key:str, default=None):
         '''
@@ -459,28 +502,23 @@ class BaseObject:
             return False
 
     def cleanup(self):
+        """Release owned resources without changing the caller's context."""
+        owner_valid = _is_valid_gl_context(self._context)
+        if owner_valid and self._context != QOpenGLContext.currentContext():
+            return
 
-        if self._context is not None and isinstance(self._context, QOpenGLContext) and self._context != QOpenGLContext.currentContext():
-            if self._context.isValid():
-                self._context.makeCurrent(self._context.surface())
-            else:
-                print('Invalid context')
-
+        to_delete = []
         if hasattr(self, 'materialParameter') and isinstance(self.materialParameter, Mapping):
-
-            datas = list(self.materialParameter.values())
-            toDelete = []
-            for data in datas:
-                if data['type'] == 'texture':
-                    toDelete.append(data['data'])
-            if len(toDelete):
-                glDeleteTextures(len(toDelete), toDelete)
-                # print(f'Deleted textures: {toDelete}')
+            to_delete = [data['data'] for data in self.materialParameter.values()
+                         if data['type'] == 'texture']
             del self.materialParameter
-        
-        
-        self.vao.cleanup()
-        
+        self._context = None
+        try:
+            if owner_valid and to_delete:
+                glDeleteTextures(len(to_delete), to_delete)
+        finally:
+            self.vao.cleanup()
+
     def __del__(self, ):
         try:
             self.cleanup()
@@ -1382,6 +1420,11 @@ class Mesh(BaseObject):
 
         # self.uv = texcoord.reshape(-1, 2) if isinstance(texcoord, np.ndarray) else None
         self.color = self.checkColor(vertex.shape, color)
+        # A material with no explicit vertex color has a white multiplier.
+        # Raster keeps its legacy gray fallback; RT reads the canonical source.
+        implicit_color = color is None or color is DEFAULT_COLOR4
+        self.rt_source_color = (np.ones_like(self.color) if texture is not None and implicit_color
+                                else self.color)
         self.norm = norm.reshape(-1, 3)
         self.material = texture
         self.texture_filter = texture_filter

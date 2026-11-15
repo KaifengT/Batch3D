@@ -62,10 +62,10 @@
          </size>
         </property>
         <property name="styleSheet">
-         <string notr="true">
+         <string notr="true">QWidget#tool {
 background-color: rgb(32, 30, 28);
 border-radius:10px;
-</string>
+}</string>
         </property>
         <layout class="QVBoxLayout" name="verticalLayout">
          <item>

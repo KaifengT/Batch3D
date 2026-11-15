@@ -73,6 +73,10 @@ class BaseObject:
             props (dict): A dictionary of properties to set.
         '''
         ...
+    def markRTGeometryDirty(self) -> None:
+        """Notify path tracing after modifying mesh vertex/index/normal arrays in place."""
+        ...
+
     def getProp(self, key:str, default=None):
         '''
         Get a property for the object.
@@ -508,6 +512,9 @@ class GLWidget(QOpenGLWidget):
                 Available properties include:
                 - 'size': Size of the object (float).
                 - 'isShow': Visibility of the object (boolean).
+                - 'rt_material': Partial base_color/transmission/ior/roughness/metallic overrides; None clears them.
+                  base_color is normalized sRGB RGB and preserves source alpha.
+                  Unspecified fields inherit from input material, then the original material.
                 - 'transform': Transformation matrix of the object (4x4 numpy array), same as the one used in setObjTransform.
         Returns:
             None
@@ -544,6 +551,30 @@ class GLWidget(QOpenGLWidget):
         Returns:
             None
         '''
+        ...
+
+    def setRenderEngine(self, engine: str) -> None:
+        """Select raster or optional pathtrace; unsupported devices fall back to raster."""
+        ...
+
+    def setPathTraceSettings(self, settings: Optional[dict] = None, **kwargs) -> None:
+        """Update max_samples (1..16384), max_bounces (1..32), denoise, exposure (-10..10 EV)."""
+        ...
+
+    def setPathTraceLighting(self, lighting: Optional[dict] = None, **kwargs) -> None:
+        """Update environment_enabled, sRGB environment color/intensity, studio_enabled, and point_lights.
+
+        Each light has position (scene units), optional name, sRGB color, nonnegative
+        intensity and radius (scene units), and enabled. Point irradiance falls as I/d^2.
+        """
+        ...
+
+    def getPathTraceLighting(self) -> dict:
+        """Return a deep copy of the complete path tracing lighting configuration."""
+        ...
+
+    def getRenderEngineStatus(self) -> dict:
+        """Return requested_engine, effective_engine/engine, state, samples, max_samples, reason."""
         ...
 
     def setRenderMode(self, mode:int):
@@ -732,6 +763,8 @@ class b3d(QMainWindow):
         key: top-level name or tuple of original dictionary keys, e.g.
             ('group1', 'pcd1') or ('group2', 'nested').
         props: 'isShow' controls visibility; 'size' applies to adjustable leaves.
+            'rt_material' sets partial base_color/transmission/ior/roughness/metallic
+            overrides on meshes; None clears them. Overrides survive reloads.
             Group visibility overwrites all descendant states. Members can then
             be toggled independently without a separate parent visibility mask.
         """

@@ -3,6 +3,8 @@
 # Batch3D
 一款用于批量查看本地或远程3D数据的工具。
 
+现支持可选的 Windows NVIDIA RTX 路径追踪，可与原有 OpenGL 渲染切换，提供渐进式光照、反射和玻璃折射。参见[构建与材质设置说明](docs/raytracing.md)及[演示场景](example/example_13_raytracing.py)。普通渲染无需安装 CUDA 或 OptiX。
+
 ![image](asset/cover1.png)
 
 ## 启动

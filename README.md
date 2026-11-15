@@ -3,6 +3,8 @@
 # Batch3D
 A tool for batch viewing local or remote 3D data.
 
+Optional Windows NVIDIA RTX path tracing is available alongside the original OpenGL renderer, including progressive lighting, reflections, and glass refraction. See the [renderer setup and material API](docs/raytracing.md) and [example scene](example/example_13_raytracing.py). The regular renderer does not require CUDA or OptiX.
+
 ![image](asset/cover1.png)
 
 ## Launch

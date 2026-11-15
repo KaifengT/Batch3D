@@ -1,5 +1,7 @@
 """Object controls that preserve the dictionary hierarchy of a scene."""
 
+import copy
+
 from PySide6.QtCore import Qt, Signal, QSize, QRectF
 from PySide6.QtGui import QFont, QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import Slider, ToggleToolButton, TreeWidget, isDarkTheme, setCustomStyleSheet
+from .rtMaterialDialog import RayTracingMaterialDialog, edit_raytracing_material
 
 
 class VisibilityButton(ToggleToolButton):
@@ -75,9 +78,47 @@ class ObjectTreeWidget(TreeWidget):
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSortingEnabled(False)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         # Fluent's default 20px left padding clips controls in narrow columns.
         cell_style = 'QTreeView::item { padding: 4px; padding-left: 4px; }'
         setCustomStyleSheet(self, cell_style, cell_style)
+
+    def material_target_at(self, position):
+        """Resolve the right-clicked leaf, never a previously selected row."""
+        item = self.itemAt(position)
+        object_id = next((key for key, record in self._objects.items()
+                          if record['item'] is item), None)
+        if object_id is None:
+            return None
+        from glw.GLMesh import Mesh
+        mesh = self._objects[object_id].get('obj')
+        if not isinstance(mesh, Mesh):
+            return None
+        self.setCurrentItem(item)
+        return object_id, mesh
+
+    def edit_raytracing_material(self, object_id, expected_obj=None, *, is_current=None):
+        record = self._objects.get(object_id)
+        if record is None:
+            return False
+        from glw.GLMesh import Mesh
+        mesh = record.get('obj')
+        if not isinstance(mesh, Mesh) or (expected_obj is not None and mesh is not expected_obj):
+            return False
+        if is_current is not None and not is_current():
+            return False
+        applied = False
+
+        def apply_material(value):
+            nonlocal applied
+            current = self._objects.get(object_id)
+            if (current is not None and current.get('obj') is mesh
+                    and (is_current is None or is_current())):
+                applied = self.set_object_props(object_id, {'rt_material': value})
+
+        accepted = edit_raytracing_material(
+            mesh, self, overrides=record.get('rt_material'), apply=apply_material)
+        return accepted and applied
 
     def viewportEvent(self, event):
         # Fluent assumes the branches are in column 0. Use Qt's hit testing for
@@ -214,6 +255,11 @@ class ObjectTreeWidget(TreeWidget):
                 'isShow': old_props['isShow'] if old_props is not None else visible,
                 'size': old_props['size'] if old_props is not None else self.DEFAULT_SIZE,
             }
+            if old_props is not None and 'rt_material' in old_props:
+                record['rt_material'] = old_props['rt_material']
+            elif getattr(obj, 'getProp', lambda *args: None)('rt_material') is not None:
+                from glw.raytracing import validate_material
+                record['rt_material'] = validate_material(obj.getProp('rt_material'))
             if old_props is None and adjustable:
                 record['size'] = int(getattr(obj, 'size', self.DEFAULT_SIZE))
             self._objects[object_id] = record
@@ -226,6 +272,7 @@ class ObjectTreeWidget(TreeWidget):
             if adjustable and record['slider'] is None:
                 record['size'] = int(getattr(obj, 'size', self.DEFAULT_SIZE))
 
+        record['obj'] = obj
         item = record['item']
         self.itemWidget(item, 1).setStyleSheet(self._label_style(colors))
         if adjustable and record['slider'] is None:
@@ -265,7 +312,11 @@ class ObjectTreeWidget(TreeWidget):
 
     def get_object_props(self, object_id):
         record = self._objects[object_id]
-        return {'isShow': record['isShow'], 'size': record['size']}
+        props = {'isShow': record['isShow'], 'size': record['size']}
+        if 'rt_material' in record:
+            props['rt_material'] = (copy.deepcopy(record['rt_material'])
+                                    if record['rt_material'] is not None else None)
+        return props
 
     def _set_leaf_button(self, record):
         button = record['button']
@@ -300,6 +351,9 @@ class ObjectTreeWidget(TreeWidget):
 
     def _update_object_props(self, object_id, props):
         record = self._objects[object_id]
+        if 'rt_material' in props:
+            from glw.raytracing import validate_material
+            record['rt_material'] = validate_material(props['rt_material'])
         if 'isShow' in props:
             record['isShow'] = bool(props['isShow'])
             self._set_leaf_button(record)

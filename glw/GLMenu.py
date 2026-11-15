@@ -1,11 +1,17 @@
-from PySide6.QtCore import Qt, QObject
+from PySide6.QtCore import Qt, QObject, Signal, QSize
 from PySide6.QtWidgets import (QFrame, QVBoxLayout, QHBoxLayout, QSizePolicy,
-                               QSpacerItem)
-from PySide6.QtGui import QKeySequence
+                               QSpacerItem, QDialog, QFormLayout, QListWidgetItem)
+from PySide6.QtGui import QKeySequence, QColor, QIcon, QPainter, QPixmap
+import copy
 import webbrowser
 from qfluentwidgets import (Action, BodyLabel, DropDownToolButton, SegmentedWidget, RoundMenu, \
-                            SpinBox, DoubleSpinBox, SwitchButton, Slider, ComboBox)
+                            SpinBox, DoubleSpinBox, CompactDoubleSpinBox, SwitchButton, Slider, ComboBox,
+                            PushButton, PrimaryPushButton, CheckBox, LineEdit, ListWidget,
+                            SimpleCardWidget, SubtitleLabel, ColorDialog)
 from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets.common.style_sheet import CustomStyleSheet
+from ui.renderProgress import RenderProgressRing
+from .rt_lighting import DEFAULT_LIGHT_COLOR
 
 
 def getCameraComboBox(parent):
@@ -18,23 +24,38 @@ def getCameraComboBox(parent):
 
 
 class GLViewContextMenu(QObject):
-    def __init__(self, parent=None, look_at_callback=None):
+    def __init__(self, parent=None, look_at_callback=None, material_callback=None):
         super().__init__(parent)
 
         self.look_at_callback = look_at_callback
+        self.material_callback = material_callback
         self._lookAtPoint = None
+        self._materialTarget = None
 
         self.menu = RoundMenu(parent=parent)
         self.lookAtAction = Action(text='Focus', parent=self)
         self.lookAtAction.triggered.connect(self._onLookAtTriggered)
         self.menu.addAction(self.lookAtAction)
+        self.materialAction = Action(text='Material…', parent=self)
+        self.materialAction.triggered.connect(self._onMaterialTriggered)
+        self.menu.addAction(self.materialAction)
 
-    def popupLookAtPoint(self, globalPos, point):
+    def popupLookAtPoint(self, globalPos, point, material_target=None):
         self._lookAtPoint = point.copy() if hasattr(point, 'copy') else point
+        self._materialTarget = material_target
+        self.lookAtAction.setEnabled(point is not None)
+        self.materialAction.setEnabled(material_target is not None)
         self.menu.popup(globalPos)
 
     def clearLookAtPoint(self):
         self._lookAtPoint = None
+        self._materialTarget = None
+
+    def _onMaterialTriggered(self):
+        target = self._materialTarget
+        self._materialTarget = None
+        if target is not None and self.material_callback is not None:
+            self.material_callback(target)
 
     def _onLookAtTriggered(self):
         if self._lookAtPoint is None or self.look_at_callback is None:
@@ -43,6 +64,360 @@ class GLViewContextMenu(QObject):
         point = self._lookAtPoint
         self._lookAtPoint = None
         self.look_at_callback(point)
+
+
+class LightingColorButton(PushButton):
+    """A color swatch that keeps sRGB values independent of background color."""
+
+    colorChanged = Signal()
+
+    def __init__(self, color, parent=None):
+        super().__init__(parent)
+        self.setMinimumWidth(130)
+        self.setColor(color)
+        self.clicked.connect(self._choose_color)
+
+    def color(self):
+        return list(self._color)
+
+    def setColor(self, color):
+        self._color = [float(value) for value in color]
+        swatch = QColor.fromRgbF(*self._color)
+        self.setText(swatch.name().upper())
+        icon = QPixmap(36, 36)
+        icon.setDevicePixelRatio(2)
+        icon.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(icon)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(128, 128, 128, 160))
+        painter.setBrush(swatch)
+        painter.drawRoundedRect(1, 1, 16, 16, 3, 3)
+        painter.end()
+        self.setIcon(QIcon(icon))
+        self.setIconSize(QSize(18, 18))
+
+    def _choose_color(self):
+        dialog = ColorDialog(QColor.fromRgbF(*self._color), "Choose color", self.window())
+        for field, text in ((dialog.yesButton, "OK"), (dialog.cancelButton, "Cancel"),
+                            (dialog.editLabel, "Edit color"), (dialog.redLabel, "Red"),
+                            (dialog.greenLabel, "Green"), (dialog.blueLabel, "Blue")):
+            field.setText(text)
+        dialog.colorChanged.connect(self._apply_color)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _apply_color(self, chosen):
+        self.setColor([chosen.redF(), chosen.greenF(), chosen.blueF()])
+        self.colorChanged.emit()
+
+
+class PathTraceLightingDialog(QDialog):
+    """Edit a local lighting draft; only Apply/OK emits a validated copy."""
+
+    lightingApplied = Signal(dict)
+
+    def __init__(self, lighting, parent=None):
+        super().__init__(parent)
+        from .rt_lighting import validate_lighting
+        self.setWindowTitle("Ray Tracing Lighting")
+        self.setObjectName("pathTraceLightingDialog")
+        style = CustomStyleSheet(self)
+        style.setCustomStyleSheet(
+            "QDialog#pathTraceLightingDialog { background: #f3f3f3; }",
+            "QDialog#pathTraceLightingDialog { background: #202020; }")
+        style.apply(self)
+        self.setMinimumSize(780, 540)
+        self.resize(820, 560)
+        self._loading = False
+        self._lights = []
+        self._selected = -1
+        self._initial = validate_lighting(lighting)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(16)
+        environment = SimpleCardWidget(self)
+        environment_layout = QVBoxLayout(environment)
+        environment_layout.setContentsMargins(16, 14, 16, 16)
+        environment_layout.setSpacing(14)
+        environment_header = QHBoxLayout()
+        environment_header.addWidget(SubtitleLabel("Environment", environment))
+        self.environment_enabled = SwitchButton(environment)
+        self.environment_enabled.setOnText("On")
+        self.environment_enabled.setOffText("Off")
+        self.environment_enabled.setAccessibleName("Environment lighting")
+        environment_header.addWidget(self.environment_enabled)
+        environment_header.addStretch()
+        self.studio_enabled = CheckBox("Studio lighting", environment)
+        environment_header.addWidget(self.studio_enabled)
+        environment_layout.addLayout(environment_header)
+        environment_row = QHBoxLayout()
+        environment_row.setSpacing(12)
+        environment_row.addWidget(BodyLabel("Color", environment))
+        self.environment_color = LightingColorButton(DEFAULT_LIGHT_COLOR, environment)
+        environment_row.addWidget(self.environment_color)
+        environment_row.addStretch()
+        environment_row.addWidget(BodyLabel("Intensity", environment))
+        self.environment_intensity = self._number(0.0, 1000000.0, .05)
+        self.environment_intensity.valueChanged.connect(self._edit_environment_intensity)
+        environment_row.addWidget(self.environment_intensity)
+        environment_layout.addLayout(environment_row)
+        self.environment_enabled.checkedChanged.connect(self._toggle_environment)
+        layout.addWidget(environment)
+
+        content = QHBoxLayout()
+        content.setSpacing(16)
+        lights = SimpleCardWidget(self)
+        left = QVBoxLayout(lights)
+        left.setContentsMargins(14, 14, 14, 14)
+        left.setSpacing(12)
+        left.addWidget(SubtitleLabel("Lights", lights))
+        self.light_list = ListWidget(lights)
+        self.light_list.setMinimumWidth(190)
+        self.light_list.currentRowChanged.connect(self._select_light)
+        self.light_list.itemChanged.connect(self._list_enabled_changed)
+        left.addWidget(self.light_list, 1)
+        light_buttons = QHBoxLayout()
+        self.add_button = PushButton(FIF.ADD, "Add", lights)
+        self.remove_button = PushButton(FIF.DELETE, "Remove", lights)
+        self.add_button.clicked.connect(self.addLight)
+        self.remove_button.clicked.connect(self.removeLight)
+        light_buttons.addWidget(self.add_button)
+        light_buttons.addWidget(self.remove_button)
+        left.addLayout(light_buttons)
+        content.addWidget(lights, 2)
+
+        self.light_editor = SimpleCardWidget(self)
+        editor_layout = QVBoxLayout(self.light_editor)
+        editor_layout.setContentsMargins(16, 14, 16, 16)
+        editor_layout.setSpacing(16)
+        editor_header = QHBoxLayout()
+        editor_header.addWidget(SubtitleLabel("Light", self.light_editor))
+        editor_header.addStretch()
+        self.light_enabled = CheckBox("Enabled", self.light_editor)
+        editor_header.addWidget(self.light_enabled)
+        editor_layout.addLayout(editor_header)
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        form.setHorizontalSpacing(12)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.light_name = LineEdit(self.light_editor)
+        self.light_name.setPlaceholderText("Light name")
+        form.addRow(BodyLabel("Name", self.light_editor), self.light_name)
+        self.position = []
+        position_row = QHBoxLayout()
+        position_row.setSpacing(8)
+        for axis in "XYZ":
+            value = self._number(-1000000.0, 1000000.0, .1, compact=True)
+            value.setMinimumWidth(105)
+            value.setPrefix(axis + " ")
+            self.position.append(value)
+            position_row.addWidget(value, 1)
+        form.addRow(BodyLabel("Position", self.light_editor), position_row)
+        self.light_color = LightingColorButton(DEFAULT_LIGHT_COLOR, self.light_editor)
+        form.addRow(BodyLabel("Color", self.light_editor), self.light_color)
+        self.light_intensity = self._number(0.0, 1000000.0, .25)
+        form.addRow(BodyLabel("Intensity", self.light_editor), self.light_intensity)
+        self.light_radius = self._number(0.0, 1000000.0, .05)
+        form.addRow(BodyLabel("Radius", self.light_editor), self.light_radius)
+        editor_layout.addLayout(form)
+        editor_layout.addStretch()
+        content.addWidget(self.light_editor, 4)
+        layout.addLayout(content, 1)
+
+        self.light_name.textEdited.connect(self._edit_light)
+        self.light_enabled.toggled.connect(self._edit_light)
+        self.light_color.colorChanged.connect(self._edit_light)
+        for field in (*self.position, self.light_intensity, self.light_radius):
+            field.valueChanged.connect(self._edit_light)
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.restore_button = PushButton("Restore defaults", self)
+        self.restore_button.clicked.connect(self.restoreDefaults)
+        footer.addWidget(self.restore_button)
+        footer.addStretch()
+        self.ok_button = PrimaryPushButton("OK", self)
+        self.apply_button = PushButton("Apply", self)
+        self.cancel_button = PushButton("Cancel", self)
+        self.ok_button.clicked.connect(self._accept)
+        self.apply_button.clicked.connect(self.apply)
+        self.cancel_button.clicked.connect(self.reject)
+        for button in (self.ok_button, self.apply_button, self.cancel_button):
+            button.setMinimumWidth(88)
+            footer.addWidget(button)
+        for button in (self.add_button, self.remove_button, self.restore_button,
+                       self.environment_color, self.light_color,
+                       self.ok_button, self.apply_button, self.cancel_button):
+            button.setAutoDefault(False)
+        self.ok_button.setDefault(True)
+        layout.addLayout(footer)
+        self.setLighting(self._initial)
+
+    def _number(self, minimum, maximum, step, compact=False):
+        value = (CompactDoubleSpinBox if compact else DoubleSpinBox)(self)
+        value.setRange(minimum, maximum)
+        value.setDecimals(4)
+        value.setSingleStep(step)
+        value.setKeyboardTracking(False)
+        value.setMinimumWidth(145)
+        return value
+
+    @staticmethod
+    def _set_number(widget, value):
+        # Keep API-provided finite values even outside normal interactive ranges.
+        widget.setRange(min(widget.minimum(), value), max(widget.maximum(), value))
+        widget.setValue(value)
+
+    def setLighting(self, lighting):
+        from .rt_lighting import validate_lighting
+        values = validate_lighting(lighting)
+        self._loading = True
+        try:
+            self.environment_color.setColor(values["environment_color"])
+            self._environment_intensity = values["environment_intensity"]
+            self._set_number(self.environment_intensity, self._environment_intensity)
+            self.environment_enabled.setChecked(values["environment_enabled"])
+            self._toggle_environment()
+            self.studio_enabled.setChecked(values["studio_enabled"])
+            self._lights = values["point_lights"]
+            self._selected = -1
+            self.light_list.clear()
+            for index in range(len(self._lights)):
+                self._append_item(index)
+        finally:
+            self._loading = False
+        if self._lights:
+            self.light_list.setCurrentRow(0)
+        else:
+            self._select_light(-1)
+
+    def _append_item(self, index):
+        light = self._lights[index]
+        item = QListWidgetItem(light.get("name") or f"Light {index + 1}")
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked if light["enabled"] else Qt.CheckState.Unchecked)
+        self.light_list.addItem(item)
+
+    def _select_light(self, index):
+        if self._loading:
+            return
+        self._selected = index
+        valid = 0 <= index < len(self._lights)
+        self.light_editor.setEnabled(valid)
+        self.remove_button.setEnabled(valid)
+        if not valid:
+            self.light_name.clear()
+            return
+        light = self._lights[index]
+        self._loading = True
+        try:
+            self.light_name.setText(light.get("name", ""))
+            self.light_enabled.setChecked(light["enabled"])
+            for field, number in zip(self.position, light["position"]):
+                self._set_number(field, number)
+            self.light_color.setColor(light["color"])
+            self._set_number(self.light_intensity, light["intensity"])
+            self._set_number(self.light_radius, light["radius"])
+        finally:
+            self._loading = False
+
+    def _edit_light(self, *args):
+        if self._loading or not 0 <= self._selected < len(self._lights):
+            return
+        light = self._lights[self._selected]
+        source = self.sender()
+        if source is self.light_name:
+            light["name"] = self.light_name.text()
+        elif source is self.light_enabled:
+            light["enabled"] = self.light_enabled.isChecked()
+        elif source is self.light_color:
+            light["color"] = self.light_color.color()
+        elif source is self.light_intensity:
+            light["intensity"] = self.light_intensity.value()
+        elif source is self.light_radius:
+            light["radius"] = self.light_radius.value()
+        elif source in self.position:
+            light["position"][self.position.index(source)] = source.value()
+        self._loading = True
+        try:
+            item = self.light_list.item(self._selected)
+            item.setText(self.light_name.text() or f"Light {self._selected + 1}")
+            item.setCheckState(Qt.CheckState.Checked if self.light_enabled.isChecked()
+                              else Qt.CheckState.Unchecked)
+        finally:
+            self._loading = False
+
+    def _toggle_environment(self, enabled=None):
+        enabled = self.environment_enabled.isChecked()
+        self.environment_color.setEnabled(enabled)
+        self.environment_intensity.setEnabled(enabled)
+
+    def _edit_environment_intensity(self, value):
+        if not self._loading:
+            self._environment_intensity = value
+
+    def _list_enabled_changed(self, item):
+        if self._loading:
+            return
+        index = self.light_list.row(item)
+        if not 0 <= index < len(self._lights):
+            return
+        enabled = item.checkState() == Qt.CheckState.Checked
+        self._lights[index]["enabled"] = enabled
+        if index == self._selected:
+            self._loading = True
+            self.light_enabled.setChecked(enabled)
+            self._loading = False
+
+    def addLight(self):
+        names = {light.get("name") for light in self._lights}
+        number = len(self._lights) + 1
+        while f"Light {number}" in names:
+            number += 1
+        self._lights.append({"name": f"Light {number}", "position": [2., -2., 3.],
+                             "color": list(DEFAULT_LIGHT_COLOR), "intensity": 10.,
+                             "radius": .15, "enabled": True})
+        self._loading = True
+        self._append_item(len(self._lights) - 1)
+        self._loading = False
+        self.light_list.setCurrentRow(len(self._lights) - 1)
+
+    def removeLight(self):
+        if not 0 <= self._selected < len(self._lights):
+            return
+        index = self._selected
+        self._loading = True
+        try:
+            self._lights.pop(index)
+            self.light_list.takeItem(index)
+            self._selected = -1
+        finally:
+            self._loading = False
+        next_index = min(index, len(self._lights) - 1)
+        self.light_list.setCurrentRow(next_index)
+        self._select_light(next_index)
+
+    def restoreDefaults(self):
+        from .rt_lighting import DEFAULT_LIGHTING
+        self.setLighting(DEFAULT_LIGHTING)
+
+    def lighting(self):
+        from .rt_lighting import validate_lighting
+        return validate_lighting({
+            "environment_enabled": self.environment_enabled.isChecked(),
+            "environment_color": self.environment_color.color(),
+            "environment_intensity": self._environment_intensity,
+            "studio_enabled": self.studio_enabled.isChecked(),
+            "point_lights": self._lights,
+        })
+
+    def apply(self):
+        self.lightingApplied.emit(self.lighting())
+
+    def _accept(self):
+        self.apply()
+        self.accept()
 
 
 class GLSettingWidget(QObject):
@@ -68,11 +443,22 @@ class GLSettingWidget(QObject):
                  ssao_kernel_size_callback=None,
                  ssao_strength_callback=None,
                  enable_msaa_callback=None,
-                 msaa_samples_callback=None):
+                 msaa_samples_callback=None,
+                 render_engine_callback=None,
+                 pathtrace_settings_callback=None,
+                 pathtrace_lighting_callback=None):
         super().__init__()
         
         self.parent = parent
         self.render_mode_callback = render_mode_callback
+        self.render_engine_callback = render_engine_callback
+        self.pathtrace_settings_callback = pathtrace_settings_callback
+        self.pathtrace_lighting_callback = pathtrace_lighting_callback
+        from .rt_lighting import validate_lighting
+        self._lighting_config = validate_lighting({})
+        self._renderer_status = {"engine": "raster", "requested_engine": "raster"}
+        self._raster_menu_rows = []
+        self._pathtrace_menu_rows = []
         self.flat_shading_callback = flat_shading_callback
         self.camera_control_callback = camera_control_callback
         self.camera_persp_callback = camera_persp_callback
@@ -98,14 +484,32 @@ class GLSettingWidget(QObject):
     def _setup_ui(self):
         
         self.gl_setting_button = DropDownToolButton(FIF.SETTING, self.parent)
+        self.gl_setting_button.setToolTip("Render settings")
+        self.render_progress = RenderProgressRing(self.parent)
         
         self.gl_setting_Menu = RoundMenu(parent=self.parent)
         
         frame = QFrame()
         frame.setLayout(QVBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 15)
-        frame.layout().setSpacing(10)
+        frame.layout().setContentsMargins(0, 8, 0, 4)
+        frame.layout().setSpacing(6)
 
+        self.render_engine_toggle = SegmentedWidget(parent=self.gl_setting_Menu)
+        self.render_engine_toggle.addItem("raster", "Raster")
+        self.render_engine_toggle.addItem("pathtrace", "Ray Tracing")
+        self.render_engine_toggle.setCurrentItem("raster")
+        self.render_engine_toggle.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Minimum)
+        self.render_engine_toggle.currentItemChanged.connect(self._on_render_engine_changed)
+        frame.layout().addWidget(BodyLabel("Render Engine", parent=self.gl_setting_Menu))
+        frame.layout().addWidget(self.render_engine_toggle)
+        frame.adjustSize()
+        self.gl_setting_Menu.addWidget(frame, selectable=False)
+        self._setup_pathtrace_menu()
+
+        frame = QFrame()
+        frame.setLayout(QVBoxLayout())
+        frame.layout().setContentsMargins(0, 4, 0, 4)
+        frame.layout().setSpacing(6)
         self.gl_render_mode_combobox = SegmentedWidget(parent=self.gl_setting_Menu)
         self.gl_render_mode_combobox.addItem('0', ' Line ', lambda: self._on_render_mode_changed(0))
         self.gl_render_mode_combobox.addItem('1', 'Simple', lambda: self._on_render_mode_changed(1))
@@ -114,6 +518,16 @@ class GLSettingWidget(QObject):
         self.gl_render_mode_combobox.addItem('4', 'AO', lambda: self._on_render_mode_changed(4))
         self.gl_render_mode_combobox.setCurrentItem('3')
         self.gl_render_mode_combobox.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Minimum)
+        frame.layout().addWidget(BodyLabel("Render Mode", parent=self.gl_setting_Menu))
+        frame.layout().addWidget(self.gl_render_mode_combobox)
+        frame.adjustSize()
+        self.gl_setting_Menu.addWidget(frame, selectable=False)
+        self._remember_menu_row(self._raster_menu_rows)
+
+        frame = QFrame()
+        frame.setLayout(QVBoxLayout())
+        frame.layout().setContentsMargins(0, 4, 0, 8)
+        frame.layout().setSpacing(6)
         
         self.gl_camera_control_combobox = SegmentedWidget(parent=self.gl_setting_Menu)
         self.gl_camera_control_combobox.addItem('0', 'Arcball', lambda: self._on_camera_control_changed(0))
@@ -141,9 +555,6 @@ class GLSettingWidget(QObject):
         
         
         
-        frame.layout().addWidget(BodyLabel("Render Mode", parent=self.gl_setting_Menu))
-        frame.layout().addWidget(self.gl_render_mode_combobox)
-        
         frame.layout().addWidget(BodyLabel("Camera Control", parent=self.gl_setting_Menu))
         frame.layout().addWidget(self.gl_camera_control_combobox)
         frame.layout().addWidget(BodyLabel("Camera Projection", parent=self.gl_setting_Menu))
@@ -157,7 +568,7 @@ class GLSettingWidget(QObject):
         
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.fov_spinbox = SpinBox(parent=self.gl_setting_Menu)
         self.fov_spinbox.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Minimum)
@@ -175,7 +586,7 @@ class GLSettingWidget(QObject):
         
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.far_spinbox = SpinBox(parent=self.gl_setting_Menu)
         self.far_spinbox.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Minimum)
@@ -215,7 +626,7 @@ class GLSettingWidget(QObject):
 
         frame = QFrame()
         fs_layout = QHBoxLayout()
-        fs_layout.setContentsMargins(0, 10, 0, 10)
+        fs_layout.setContentsMargins(0, 6, 0, 6)
         fs_layout.addWidget(BodyLabel("Flat Shading", parent=self.gl_setting_Menu))
         fs_layout.addItem(QSpacerItem(40, 20, QSizePolicy.Expanding, QSizePolicy.Minimum))
         fs_layout.addWidget(self.flat_shading_toggle)
@@ -225,7 +636,7 @@ class GLSettingWidget(QObject):
 
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.enable_msaa_toggle = SwitchButton(parent=self.gl_setting_Menu)
         self.enable_msaa_toggle.setChecked(True)
@@ -238,7 +649,7 @@ class GLSettingWidget(QObject):
 
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         frame.layout().addWidget(BodyLabel("MSAA Samples", parent=self.gl_setting_Menu))
         self.msaa_samples_spinbox = SpinBox(parent=self.gl_setting_Menu)
@@ -254,7 +665,7 @@ class GLSettingWidget(QObject):
         
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.enable_ssao_toggle = SwitchButton(parent=self.gl_setting_Menu)
         self.enable_ssao_toggle.setChecked(True)
@@ -265,10 +676,11 @@ class GLSettingWidget(QObject):
         frame.layout().addWidget(self.enable_ssao_toggle)
         frame.adjustSize()
         self.gl_setting_Menu.addWidget(frame, selectable=False)
+        self._remember_menu_row(self._raster_menu_rows)
 
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         ssao_kernel_label = BodyLabel("AO Kernel", parent=self.gl_setting_Menu)
         frame.layout().addWidget(ssao_kernel_label)
@@ -290,12 +702,13 @@ class GLSettingWidget(QObject):
 
         frame.adjustSize()
         self.gl_setting_Menu.addWidget(frame, selectable=False)
+        self._remember_menu_row(self._raster_menu_rows)
 
         self.gl_setting_Menu.addSeparator()
 
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.grid_control_toggle = SwitchButton(parent=self.gl_setting_Menu)
         self.grid_control_toggle.setChecked(True)
@@ -310,7 +723,7 @@ class GLSettingWidget(QObject):
         
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.axis_control_toggle = SwitchButton(parent=self.gl_setting_Menu)
         self.axis_control_toggle.setChecked(True)
@@ -324,7 +737,7 @@ class GLSettingWidget(QObject):
 
         frame = QFrame()
         frame.setLayout(QHBoxLayout())
-        frame.layout().setContentsMargins(0, 10, 0, 10)
+        frame.layout().setContentsMargins(0, 6, 0, 6)
         frame.layout().setSpacing(20)
         self.axis_size_slider = Slider(parent=self.gl_setting_Menu)
         self.axis_size_slider.setOrientation(Qt.Horizontal)
@@ -377,7 +790,172 @@ class GLSettingWidget(QObject):
 
         self.gl_setting_button.setMenu(self.gl_setting_Menu)
         self.gl_setting_button.adjustSize()
+        self._sync_raster_controls()
     
+    def _setup_pathtrace_menu(self):
+        self.pathtrace_menu = RoundMenu("Ray Tracing Settings", parent=self.gl_setting_Menu)
+        frame = QFrame()
+        frame.setLayout(QVBoxLayout())
+        frame.layout().setContentsMargins(12, 10, 12, 10)
+        self.pathtrace_samples_spinbox = SpinBox(parent=frame)
+        self.pathtrace_samples_spinbox.setMinimumWidth(160)
+        self.pathtrace_samples_spinbox.setRange(1, 16384)
+        self.pathtrace_samples_spinbox.setValue(256)
+        self.pathtrace_bounces_spinbox = SpinBox(parent=frame)
+        self.pathtrace_bounces_spinbox.setMinimumWidth(160)
+        self.pathtrace_bounces_spinbox.setRange(1, 32)
+        self.pathtrace_bounces_spinbox.setValue(8)
+        self.pathtrace_denoise_toggle = SwitchButton(parent=frame)
+        self.pathtrace_denoise_toggle.setChecked(True)
+        self.pathtrace_exposure_spinbox = DoubleSpinBox(parent=frame)
+        self.pathtrace_exposure_spinbox.setMinimumWidth(160)
+        self.pathtrace_exposure_spinbox.setRange(-10.0, 10.0)
+        self.pathtrace_exposure_spinbox.setDecimals(2)
+        self.pathtrace_exposure_spinbox.setSingleStep(0.25)
+        self.pathtrace_exposure_spinbox.setValue(0.0)
+        self.pathtrace_exposure_spinbox.setSuffix(" EV")
+        for label, widget in (
+                ("Max samples", self.pathtrace_samples_spinbox),
+                ("Max bounces", self.pathtrace_bounces_spinbox),
+                ("Denoise", self.pathtrace_denoise_toggle),
+                ("Exposure", self.pathtrace_exposure_spinbox)):
+            row = QHBoxLayout()
+            row.addWidget(BodyLabel(label, parent=frame))
+            row.addStretch()
+            row.addWidget(widget)
+            frame.layout().addLayout(row)
+        for widget in (self.pathtrace_samples_spinbox, self.pathtrace_bounces_spinbox,
+                       self.pathtrace_exposure_spinbox):
+            widget.valueChanged.connect(self._on_pathtrace_settings_changed)
+        self.pathtrace_denoise_toggle.checkedChanged.connect(self._on_pathtrace_settings_changed)
+        frame.adjustSize()
+        # RoundMenu reserves an item inset; leave room without forcing the
+        # embedded frame wider than its viewport.
+        frame.resize(max(300, frame.width() + 24), frame.height())
+        self.pathtrace_menu.addWidget(frame, selectable=False)
+        self.gl_setting_Menu.addMenu(self.pathtrace_menu)
+        self._remember_menu_row(self._pathtrace_menu_rows)
+        self.pathtrace_lighting_action = Action(text="Ray Tracing Lighting…", parent=self)
+        self.pathtrace_lighting_action.triggered.connect(self._open_lighting_dialog)
+        self.gl_setting_Menu.addAction(self.pathtrace_lighting_action)
+        self._remember_menu_row(self._pathtrace_menu_rows)
+
+    def _remember_menu_row(self, rows):
+        item = self.gl_setting_Menu.view.item(self.gl_setting_Menu.view.count() - 1)
+        rows.append((item, QSize(item.sizeHint())))
+
+    def _set_menu_rows_visible(self, rows, visible):
+        changed = False
+        for item, size in rows:
+            if item.isHidden() == (not visible):
+                continue
+            # RoundMenu counts every item's sizeHint, including hidden rows.
+            # Collapse the hint as well so the popup actually becomes smaller.
+            item.setHidden(not visible)
+            item.setSizeHint(size if visible else QSize(0, 0))
+            widget = self.gl_setting_Menu.view.itemWidget(item)
+            if widget is not None:
+                widget.setVisible(visible)
+            changed = True
+        return changed
+
+    def _pathtrace_lighting(self):
+        return copy.deepcopy(self._lighting_config)
+
+    def setPathTraceLighting(self, settings, notify=False):
+        from .rt_lighting import validate_lighting
+        self._lighting_config = validate_lighting(settings, self._lighting_config)
+        if notify and self.pathtrace_lighting_callback:
+            self.pathtrace_lighting_callback(self._pathtrace_lighting())
+
+    def _open_lighting_dialog(self):
+        self.gl_setting_Menu.hide()
+        dialog = PathTraceLightingDialog(self._pathtrace_lighting(), self.parent)
+        dialog.lightingApplied.connect(lambda lighting: self.setPathTraceLighting(lighting, notify=True))
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _pathtrace_settings(self):
+        return {
+            "max_samples": self.pathtrace_samples_spinbox.value(),
+            "max_bounces": self.pathtrace_bounces_spinbox.value(),
+            "denoise": self.pathtrace_denoise_toggle.isChecked(),
+            "exposure": self.pathtrace_exposure_spinbox.value(),
+        }
+
+    def setPathTraceSettings(self, settings, notify=False):
+        from .raytracing import validate_settings
+        values = validate_settings(settings, self._pathtrace_settings())
+        for key, widget in (
+                ("max_samples", self.pathtrace_samples_spinbox),
+                ("max_bounces", self.pathtrace_bounces_spinbox),
+                ("denoise", self.pathtrace_denoise_toggle),
+                ("exposure", self.pathtrace_exposure_spinbox)):
+            blocked = widget.blockSignals(True)
+            try:
+                if key == "denoise":
+                    widget.setChecked(values[key])
+                else:
+                    widget.setValue(values[key])
+            finally:
+                widget.blockSignals(blocked)
+        if notify:
+            self._on_pathtrace_settings_changed()
+
+    def _on_render_engine_changed(self, engine):
+        self._renderer_status.update(
+            requested_engine=engine, engine=engine,
+            state="initializing" if engine == "pathtrace" else "raster")
+        self._sync_raster_controls()
+        if self.render_engine_callback:
+            self.render_engine_callback(engine)
+
+    def _on_pathtrace_settings_changed(self, *args):
+        if self.pathtrace_settings_callback:
+            self.pathtrace_settings_callback(self._pathtrace_settings())
+
+    def _sync_raster_controls(self):
+        requested = self._renderer_status.get("requested_engine", self._renderer_status.get("engine"))
+        # Camera movement temporarily uses raster preview; keep the menu stable.
+        active = requested == "pathtrace" and self._renderer_status.get("state") not in ("error", "closed")
+        self.gl_render_mode_combobox.setEnabled(not active)
+        self.enable_ssao_toggle.setEnabled(not active)
+        ssao = self.enable_ssao_toggle.isChecked() and not active
+        self.ssao_kernel_size_spinbox.setEnabled(ssao)
+        self.ssao_strength_spinbox.setEnabled(ssao)
+        changed = self._set_menu_rows_visible(self._raster_menu_rows, not active)
+        changed = self._set_menu_rows_visible(self._pathtrace_menu_rows, active) or changed
+        if not active:
+            menu = self.gl_setting_Menu
+            if menu.lastHoverSubMenuItem is self.pathtrace_menu.menuItem:
+                menu.timer.stop()
+                menu.lastHoverItem = None
+                menu.lastHoverSubMenuItem = None
+            if self.pathtrace_menu.isVisible():
+                self.pathtrace_menu.isHideBySystem = False
+                self.pathtrace_menu.hide()
+        if changed:
+            self.gl_setting_Menu.view.doItemsLayout()
+            self.gl_setting_Menu.view.adjustSize()
+            self.gl_setting_Menu.adjustSize()
+            menu = self.gl_setting_Menu
+            if menu.isVisible() and menu.screen() is not None:
+                bounds = menu.screen().availableGeometry()
+                menu.move(max(bounds.left(), min(menu.x(), bounds.right() - menu.width() + 1)),
+                          max(bounds.top(), min(menu.y(), bounds.bottom() - menu.height() + 1)))
+
+    def setRendererStatus(self, status):
+        """Reflect requested/effective engines without firing renderer callbacks."""
+        self._renderer_status = dict(status)
+        requested = status.get("requested_engine", status.get("engine", "raster"))
+        blocked = self.render_engine_toggle.blockSignals(True)
+        self.render_engine_toggle.setCurrentItem(requested)
+        self.render_engine_toggle.blockSignals(blocked)
+        reason = str(status.get("reason") or "")
+        self.gl_setting_button.setToolTip(f"Ray tracing unavailable: {reason}" if reason else "Render settings")
+        self.render_progress.setRendererStatus(status)
+        self._sync_raster_controls()
+
     def _on_render_mode_changed(self, mode):
         if self.render_mode_callback:
             self.render_mode_callback(mode)
@@ -443,8 +1021,7 @@ class GLSettingWidget(QObject):
             self.enable_ssao_callback(state)
             
 
-        self.ssao_kernel_size_spinbox.setEnabled(state)
-        self.ssao_strength_spinbox.setEnabled(state)
+        self._sync_raster_controls()
         
     def _on_ssao_kernel_size_changed(self, size):
         if self.ssao_kernel_size_callback:
@@ -466,6 +1043,9 @@ class GLSettingWidget(QObject):
 
     def move(self, x, y):
         self.gl_setting_button.move(x, y)
+        self.render_progress.move(x - self.render_progress.width() - 8,
+                                  y + (self.gl_setting_button.height() - self.render_progress.height()) // 2)
+        self.render_progress.raise_()
     
     def get_button(self):
         return self.gl_setting_button
@@ -476,6 +1056,9 @@ class GLSettingWidget(QObject):
     def getSettings(self) -> dict:
         
         return {
+            'render_engine': self.render_engine_toggle.currentRouteKey(),
+            'pathtrace_settings': self._pathtrace_settings(),
+            'pathtrace_lighting': self._pathtrace_lighting(),
             'render_mode': self.gl_render_mode_combobox.currentRouteKey(),
             'camera_control': self.gl_camera_control_combobox.currentRouteKey(),
             'camera_persp': self.gl_camera_perp_combobox.currentRouteKey(),
@@ -527,3 +1110,17 @@ class GLSettingWidget(QObject):
         self.flat_shading_toggle.setChecked(settings.get('flat_shading', self.flat_shading_toggle.isChecked()))
         self.ssao_kernel_size_spinbox.setValue(settings.get('ssao_kernel_size', self.ssao_kernel_size_spinbox.value()))
         self.ssao_strength_spinbox.setValue(settings.get('ssao_strength', self.ssao_strength_spinbox.value()))
+
+        if 'pathtrace_settings' in settings:
+            self.setPathTraceSettings(settings['pathtrace_settings'], notify=True)
+        if 'pathtrace_lighting' in settings:
+            self.setPathTraceLighting(settings['pathtrace_lighting'], notify=True)
+        if 'render_engine' in settings:
+            engine = settings['render_engine']
+            if engine not in ('raster', 'pathtrace'):
+                raise ValueError("render_engine must be 'raster' or 'pathtrace'")
+            blocked = self.render_engine_toggle.blockSignals(True)
+            self.render_engine_toggle.setCurrentItem(engine)
+            self.render_engine_toggle.blockSignals(blocked)
+            self._on_render_engine_changed(engine)
+        self._sync_raster_controls()

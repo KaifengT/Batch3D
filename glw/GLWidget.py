@@ -4,6 +4,7 @@ copyright: (c) 2025 by KaifengTang, TingruiGuo
 import sys, os
 import struct
 import traceback
+import weakref
 import numpy as np
 from PySide6.QtCore import (Qt, Signal, QPoint, QTimer, QByteArray, QBuffer, QIODevice, QMimeData)
 from PySide6.QtGui import (QColor, QWheelEvent, QMouseEvent, QSurfaceFormat, QFont, QOpenGLContext, QImage, QPalette)
@@ -27,6 +28,9 @@ except ImportError:
 from PIL import Image
 from .GLCamera import GLCamera
 from .GLMenu import GLSettingWidget, GLViewContextMenu, getCameraComboBox
+from .raytracing import PathTraceController, SceneAdapter
+from .rt_lighting import LightingResolver, validate_lighting
+from .rt_gl import PathTracePresenter
 
 # from memory_profiler import profile
 class FBOManager:
@@ -530,6 +534,17 @@ class GLWidget(QOpenGLWidget):
 
         self._flatShading = 0
 
+        self._pathTrace = PathTraceController()
+        self._rtScene = SceneAdapter()
+        self._rtLighting = validate_lighting({})
+        self._rtLightingResolver = LightingResolver()
+        self._rtPresenter = PathTracePresenter()
+        self._rtTimer = QTimer(self)
+        self._rtTimer.setInterval(16)
+        self._rtTimer.timeout.connect(self.update)
+        self._rtLastReason = None
+        self._rtClosing = False
+
         self.glSettings = GLSettingWidget(
             parent=self,
             render_mode_callback=self.setRenderMode,
@@ -552,6 +567,9 @@ class GLWidget(QOpenGLWidget):
             ssao_strength_callback=self.setSSAOStrength,
             enable_msaa_callback=self.setEnableMSAA,
             msaa_samples_callback=self.setMSAASamples,
+            render_engine_callback=self.setRenderEngine,
+            pathtrace_settings_callback=self.setPathTraceSettings,
+            pathtrace_lighting_callback=self.setPathTraceLighting,
         )
 
         self.glSettingButton = self.glSettings.get_button()
@@ -587,7 +605,166 @@ class GLWidget(QOpenGLWidget):
         self._directRightDragAfterCanvas2DExit = False
         self._rightClickLookAtPressPos: Optional[QPoint] = None
         self._rightClickLookAtPoint: Optional[np.ndarray] = None
-        self._viewContextMenu = GLViewContextMenu(parent=self, look_at_callback=self._lookAtRightClickPoint)
+        self._rightClickMaterialRay = None
+        self._pickViewProjection = None
+        self._materialEditor = None
+        self._viewContextMenu = GLViewContextMenu(
+            parent=self, look_at_callback=self._lookAtRightClickPoint,
+            material_callback=self._editRightClickMaterial)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.cleanupPathTracing)
+
+    def setRenderEngine(self, engine: str):
+        """Select raster or optional RTX path tracing without changing the scene."""
+        self._pathTrace.set_engine(engine)
+        if engine == 'pathtrace':
+            self._rtClosing = False
+            self._rtTimer.start()
+        elif not self._pathTrace.needs_update:
+            self._rtTimer.stop()
+        else:
+            self._rtTimer.start()
+        self._syncRendererStatus()
+        self.update()
+
+    def setPathTraceSettings(self, settings=None, **kwargs):
+        """Set max_samples, max_bounces, denoise and/or exposure."""
+        values = dict(settings or {})
+        values.update(kwargs)
+        self._pathTrace.set_settings(**values)
+        if hasattr(self, 'glSettings'):
+            self.glSettings.setPathTraceSettings(self._pathTrace.settings, notify=False)
+        if self._pathTrace.needs_update:
+            self._rtTimer.start()
+        self._syncRendererStatus()
+        self.update()
+
+    def setPathTraceLighting(self, lighting=None, **kwargs):
+        """Set environment and world-space point lights for path tracing.
+
+        Colors are sRGB in [0, 1]; positions/radii use scene units. Point-light
+        intensity follows inverse-square distance falloff. Sampling is reset
+        by the resolved lighting signature on the next paint.
+        """
+        values = {} if lighting is None else dict(lighting)
+        values.update(kwargs)
+        self._rtLighting = validate_lighting(values, self._rtLighting)
+        if hasattr(self, 'glSettings'):
+            self.glSettings.setPathTraceLighting(self._rtLighting, notify=False)
+        self.update()
+
+    def getPathTraceLighting(self) -> dict:
+        """Return an independent copy of the path tracing lighting settings."""
+        return validate_lighting({}, self._rtLighting)
+
+    def getRenderEngineStatus(self) -> dict:
+        """Report the requested/effective renderer, sampling progress and errors."""
+        return self._pathTrace.status()
+
+    def _syncRendererStatus(self):
+        status = self._pathTrace.status()
+        if hasattr(self, 'glSettings'):
+            self.glSettings.setRendererStatus(status)
+        reason = status.get('reason')
+        if reason and reason != self._rtLastReason:
+            self._rtLastReason = reason
+            self.infoSignal.emit('Ray tracing unavailable', str(reason), 'warning')
+        elif not reason:
+            self._rtLastReason = None
+
+    @staticmethod
+    def _iterSceneLeaves(objects):
+        for obj in objects:
+            if isinstance(obj, UnionObject):
+                yield from GLWidget._iterSceneLeaves(obj.objs)
+            else:
+                yield obj
+
+    def _watchRayTraceObject(self, obj):
+        widget_ref = weakref.ref(self)
+
+        def changed():
+            widget = widget_ref()
+            if widget is not None:
+                try:
+                    widget.update()
+                except RuntimeError:
+                    pass  # The QObject may already have been destroyed.
+
+        for leaf in self._iterSceneLeaves([obj]):
+            leaf._rt_on_change = changed
+
+    def _updatePathTracing(self, projection, view):
+        """Poll/submit native work with a current GL context; never wait for spp."""
+        if self._rtClosing:
+            return False
+        try:
+            status = self._pathTrace.status()
+            if status.get('requested_engine') != 'pathtrace' or status.get('state') == 'error':
+                if self._pathTrace.release_inactive():
+                    if (self._rtPresenter.pbo or self._rtPresenter.program or
+                            getattr(self._rtPresenter, 'depth_program', None) or
+                            getattr(self._rtPresenter, 'texture', 0)):
+                        self._rtPresenter.close()
+                    self._rtScene = SceneAdapter()
+                    self._rtLightingResolver = LightingResolver()
+                    self._rtTimer.stop()
+                else:
+                    self._rtTimer.start()
+                self._syncRendererStatus()
+                return False
+            scene = self._rtScene.snapshot(self._objectList)
+            eye = np.linalg.inv(view)[:3, 3]
+            lighting = self._rtLightingResolver.resolve(self._rtLighting, scene)
+            camera = {
+                'inverse_view_projection': np.ascontiguousarray(np.linalg.inv(projection @ view), dtype=np.float32),
+                'view_matrix': np.ascontiguousarray(view, dtype=np.float32),
+                'position': np.asarray(eye, dtype=np.float32),
+                'projection_kind': ('orthographic' if self.camera.projection_mode ==
+                                    GLCamera.projectionMode.orthographic else 'perspective'),
+                'width': self._rawWindowW, 'height': self._rawWindowH,
+                'flat_shading': bool(self._flatShading),
+                'lights': lighting['lights'],
+                'environment_color': lighting['environment_color'],
+            }
+            self._pathTrace.tick(scene, camera)
+            if self._pathTrace.frame_ready:
+                self._rtPresenter.initialize(self)
+                self._rtPresenter.allocate(self._pathTrace, self._rawWindowW, self._rawWindowH)
+                self._rtPresenter.upload(self._pathTrace)
+            ready = self._pathTrace.has_frame and self._rtPresenter.size == (self._rawWindowW, self._rawWindowH)
+        except Exception as exc:
+            self._pathTrace.fail(str(exc))
+            ready = False
+        self._syncRendererStatus()
+        if self._pathTrace.needs_update:
+            self._rtTimer.start()
+        else:
+            self._rtTimer.stop()
+        return ready
+
+    def cleanupPathTracing(self):
+        """Release native work before the GL context/shared buffers disappear."""
+        if self._rtClosing:
+            return
+        self._rtClosing = True
+        self._rtTimer.stop()
+        try:
+            self.makeCurrent()
+            try:
+                self._pathTrace.close()
+            finally:
+                self._rtPresenter.close()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self.doneCurrent()
+
+    def closeEvent(self, event):
+        self.cleanupPathTracing()
+        super().closeEvent(event)
 
     @staticmethod
     def _normalizeRGBAColor(color) -> np.ndarray:
@@ -1045,6 +1222,21 @@ class GLWidget(QOpenGLWidget):
 
         _ID = str(ID)
         if isinstance(obj, BaseObject):
+            self._watchRayTraceObject(obj)
+            if self._objectList.get(_ID) is obj:
+                for leaf in self._iterSceneLeaves([obj]):
+                    if isinstance(leaf, Mesh):
+                        leaf.markRTGeometryDirty()
+                        if leaf.vao.getVAO():
+                            # Re-submitting an edited mesh updates the raster
+                            # preview and auxiliary depth as well as OptiX.
+                            leaf.vao.setVertexLen(len(leaf.vertex))
+                            leaf.vao.bindVertexBuffer(0, leaf.vertex, 3)
+                            leaf.vao.bindVertexBuffer(1, leaf.color, 4)
+                            leaf.vao.bindVertexBuffer(2, leaf.norm, 3)
+                            if leaf.texcoord is not None:
+                                leaf.vao.bindVertexBuffer(3, leaf.texcoord, 2)
+                            leaf.vao.bindElementBuffer(leaf.indices.ravel())
             if obj.vao.getVAO() == 0:
                 obj.load()
             if obj.getProp('hideInCanvas2D', False):
@@ -1307,6 +1499,7 @@ class GLWidget(QOpenGLWidget):
             None
         """
         lights = lights if lights is not None else self.defaultLights
+        self._rtLights = list(lights)
         numLights = min(len(lights), 5)
 
         # if hasattr(self, 'SSAOLightProg') and self.SSAOLightProg is not None:
@@ -1333,6 +1526,7 @@ class GLWidget(QOpenGLWidget):
             None
         """
         color = np.asarray(color if color is not None else self.defaultAmbient, dtype=np.float32)
+        self._rtAmbient = color.copy()
         shaderTargets = (
             (getattr(self, 'SSAOLightProg', None), getattr(self, 'SSAOLightProgLocMap', None)),
             (getattr(self, 'OITAccumProg', None), getattr(self, 'OITAccumProgLocMap', None)),
@@ -1358,6 +1552,17 @@ class GLWidget(QOpenGLWidget):
                 self.update()
 
     def initializeGL(self):
+
+        if self._rtClosing:
+            previous_settings = self._pathTrace.settings
+            previous_engine = self._pathTrace.status()['requested_engine']
+            self._pathTrace = PathTraceController()
+            self._pathTrace.set_settings(**previous_settings)
+            self._pathTrace.set_engine(previous_engine)
+            self._rtScene = SceneAdapter()
+            self._rtLightingResolver = LightingResolver()
+        self._rtClosing = False
+        self.context().aboutToBeDestroyed.connect(self.cleanupPathTracing)
 
         try:
 
@@ -1588,7 +1793,7 @@ class GLWidget(QOpenGLWidget):
         Args:
             locMap (dict): The location map for shader variables.
         '''
-        for obj in self._objectList.values():
+        for obj in self._iterSceneLeaves(self._objectList.values()):
             if not isinstance(obj, Label):
                 self._setGeoProgMVPMatrix(locMap, obj.transform, viewMatrix, projMatrix)
                 flatShadingLoc = locMap.get('u_FlatShading', -1)
@@ -1603,7 +1808,7 @@ class GLWidget(QOpenGLWidget):
         Args:
             locMap (dict): The location map for shader variables.
         '''
-        for obj in self._objectList.values():
+        for obj in self._iterSceneLeaves(self._objectList.values()):
             if isinstance(obj, Label):
                 mvpMatrix = projMatrix @ viewMatrix @ obj.transform
                 glUniformMatrix4fv(locMap['u_mvpMatrix'], 1, GL_FALSE, mvpMatrix.T, None)
@@ -1615,8 +1820,9 @@ class GLWidget(QOpenGLWidget):
     def _isPolygonRenderType(renderType) -> bool:
         return renderType in (GL_TRIANGLES, GL_QUADS, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN)
 
-    def _renderObjectWithRenderMode(self, obj:BaseObject, locMap:dict):
-        useWireframe = self._glRenderMode == 0 and self._isPolygonRenderType(obj.renderType)
+    def _renderObjectWithRenderMode(self, obj:BaseObject, locMap:dict, render_mode=None):
+        mode = self._glRenderMode if render_mode is None else render_mode
+        useWireframe = mode == 0 and self._isPolygonRenderType(obj.renderType)
         if useWireframe:
             glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
             try:
@@ -1763,8 +1969,13 @@ class GLWidget(QOpenGLWidget):
         projMatrix = self.camera.updateProjTransform(isEmit=False)
         projMatrix = self.projMatrixMod(projMatrix)
         camtrans = self.camera.updateTransform(isEmit=False)
+        self._pickViewProjection = np.asarray(projMatrix.T @ camtrans, dtype=np.float64)
 
         campos = np.linalg.inv(camtrans)[:3,3]
+
+        pathtrace_ready = self._updatePathTracing(projMatrix.T, camtrans)
+        enable_ao = self._enableSSAO if not pathtrace_ready else 0
+        render_mode = 3 if pathtrace_ready else self._glRenderMode
 
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
 
@@ -1787,7 +1998,7 @@ class GLWidget(QOpenGLWidget):
         self._renderObjs(locMap=self.SSAOGeoProgLocMap, viewMatrix=camtrans, projMatrix=projMatrix.T)
 
         ''' stage 2: SSAO Core Pass '''
-        if self._enableSSAO:
+        if enable_ao:
 
             self.SSAOCoreFBO.getFBO(self._rawWindowW, self._rawWindowH, depth=False, colors=[GL_R32F])
             self.SSAOCoreFBO.bindForWriting()
@@ -1847,18 +2058,25 @@ class GLWidget(QOpenGLWidget):
         glBindFramebuffer(GL_FRAMEBUFFER, sceneFramebuffer)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
+        if pathtrace_ready:
+            self._rtPresenter.draw(self, self._pathTrace.settings['exposure'])
+            occluders = [(obj, self._rtScene.material_for(obj))
+                         for obj in self._iterSceneLeaves(self._objectList.values())
+                         if isinstance(obj, Mesh) and self._rtScene.is_overlay_occluder(obj)]
+            self._rtPresenter.draw_occluders(self, occluders, camtrans, projMatrix.T)
+
 
 
         glUseProgram(self.SSAOLightProg)
 
-        if self._enableSSAO:
+        if enable_ao:
             self.SSAOBlurFBO.bindTextureForReading(GL_TEXTURE21, 0)
             glUniform1i(self.SSAOLightProgLocMap['u_AOMap'], 21)
 
-        glUniform1i(self.SSAOLightProgLocMap['u_enableAO'], self._enableSSAO)
+        glUniform1i(self.SSAOLightProgLocMap['u_enableAO'], enable_ao)
         glUniform3f(self.SSAOLightProgLocMap['u_CamPos'], *campos)
 
-        glUniform1i(self.SSAOLightProgLocMap['u_renderMode'], self._glRenderMode)
+        glUniform1i(self.SSAOLightProgLocMap['u_renderMode'], render_mode)
         glUniform2f(self.SSAOLightProgLocMap['u_screenSize'], float(self._rawWindowW), float(self._rawWindowH))
 
 
@@ -1867,7 +2085,7 @@ class GLWidget(QOpenGLWidget):
         glUniform1i(self.SSAOLightLineProgLocMap['u_enableAO'], 0)
         glUniform3f(self.SSAOLightLineProgLocMap['u_CamPos'], *campos)
 
-        glUniform1i(self.SSAOLightLineProgLocMap['u_renderMode'], self._glRenderMode)
+        glUniform1i(self.SSAOLightLineProgLocMap['u_renderMode'], render_mode)
         glUniform2f(self.SSAOLightLineProgLocMap['u_screenSize'], float(self._rawWindowW), float(self._rawWindowH))
 
 
@@ -1899,8 +2117,10 @@ class GLWidget(QOpenGLWidget):
         opaque_render_list = []
         transparent_render_list = []
 
-        for obj in self._objectList.values():
+        for obj in self._iterSceneLeaves(self._objectList.values()):
             if isinstance(obj, Label): continue
+            if pathtrace_ready and isinstance(obj, Mesh):
+                continue
 
             sub_objs = []
             if isinstance(obj, UnionObject):
@@ -1944,7 +2164,7 @@ class GLWidget(QOpenGLWidget):
                     if obj.renderType != GL_LINES:
                         glUseProgram(self.SSAOLightProg)
                         self._setLightProgMVPMatrix(self.SSAOLightProgLocMap, obj.transform, camtrans, projMatrix.T)
-                        self._renderObjectWithRenderMode(obj, self.SSAOLightProgLocMap)
+                        self._renderObjectWithRenderMode(obj, self.SSAOLightProgLocMap, render_mode)
                     else:
                         glUseProgram(self.SSAOLightLineProg)
                         self._setLightProgMVPMatrix(self.SSAOLightLineProgLocMap, obj.transform, camtrans, projMatrix.T)
@@ -1958,7 +2178,7 @@ class GLWidget(QOpenGLWidget):
                         else:
                             glUseProgram(self.SSAOLightProg)
                             self._setLightProgMVPMatrix(self.SSAOLightProgLocMap, _obj.transform, camtrans, projMatrix.T)
-                            self._renderObjectWithRenderMode(_obj, self.SSAOLightProgLocMap)
+                            self._renderObjectWithRenderMode(_obj, self.SSAOLightProgLocMap, render_mode)
 
 
         glUseProgram(self.SSAOLightLineProg)
@@ -2015,20 +2235,20 @@ class GLWidget(QOpenGLWidget):
 
 
             glUseProgram(self.OITAccumLineProg)
-            glUniform1i(self.OITAccumLineProgLocMap['u_enableAO'], self._enableSSAO)
+            glUniform1i(self.OITAccumLineProgLocMap['u_enableAO'], enable_ao)
             glUniform3f(self.OITAccumLineProgLocMap['u_CamPos'], *campos)
-            glUniform1i(self.OITAccumLineProgLocMap['u_renderMode'], self._glRenderMode)
+            glUniform1i(self.OITAccumLineProgLocMap['u_renderMode'], render_mode)
             glUniform2f(self.OITAccumLineProgLocMap['u_screenSize'], float(self._rawWindowW), float(self._rawWindowH))
 
             glUseProgram(self.OITAccumProg)
 
-            if self._enableSSAO:
+            if enable_ao:
                 self.SSAOBlurFBO.bindTextureForReading(GL_TEXTURE21, 0)
                 glUniform1i(self.OITAccumProgLocMap['u_AOMap'], 21)
 
-            glUniform1i(self.OITAccumProgLocMap['u_enableAO'], self._enableSSAO)
+            glUniform1i(self.OITAccumProgLocMap['u_enableAO'], enable_ao)
             glUniform3f(self.OITAccumProgLocMap['u_CamPos'], *campos)
-            glUniform1i(self.OITAccumProgLocMap['u_renderMode'], self._glRenderMode)
+            glUniform1i(self.OITAccumProgLocMap['u_renderMode'], render_mode)
             glUniform2f(self.OITAccumProgLocMap['u_screenSize'], float(self._rawWindowW), float(self._rawWindowH))
 
 
@@ -2038,7 +2258,7 @@ class GLWidget(QOpenGLWidget):
                     if obj.renderType != GL_LINES:
                         glUseProgram(self.OITAccumProg)
                         self._setLightProgMVPMatrix(self.OITAccumProgLocMap, obj.transform, camtrans, projMatrix.T)
-                        self._renderObjectWithRenderMode(obj, self.OITAccumProgLocMap)
+                        self._renderObjectWithRenderMode(obj, self.OITAccumProgLocMap, render_mode)
                     else:
                         glUseProgram(self.OITAccumLineProg)
                         self._setLightProgMVPMatrix(self.OITAccumLineProgLocMap, obj.transform, camtrans, projMatrix.T)
@@ -2052,7 +2272,7 @@ class GLWidget(QOpenGLWidget):
                         else:
                             glUseProgram(self.OITAccumProg)
                             self._setLightProgMVPMatrix(self.OITAccumProgLocMap, _obj.transform, camtrans, projMatrix.T)
-                            self._renderObjectWithRenderMode(_obj, self.OITAccumProgLocMap)
+                            self._renderObjectWithRenderMode(_obj, self.OITAccumProgLocMap, render_mode)
 
 
             glDepthMask(GL_TRUE)
@@ -2140,7 +2360,9 @@ class GLWidget(QOpenGLWidget):
         Clean all Object in the scene.
         '''
 
-        # Each Object will change its context so we dont need to call makeContext()
+        # Explicit UI cleanup owns the context; object destructors never switch it.
+        if self.isValid():
+            self.makeCurrent()
         for k, v in self._objectList.items():
             if hasattr(v, 'cleanup'):
                 v.cleanup()
@@ -2233,6 +2455,7 @@ class GLWidget(QOpenGLWidget):
     def _setRightClickLookAtCandidate(self, pos:QPoint, x:int, y:int, depth:float, worldPoint:np.ndarray):
         self._rightClickLookAtPressPos = QPoint(pos)
         self._rightClickLookAtPoint = None
+        self._rightClickMaterialRay = self._materialRayAt(pos)
 
         if not self._isValidRightClickLookAtDepth(x, y, depth):
             return
@@ -2244,7 +2467,9 @@ class GLWidget(QOpenGLWidget):
         self._rightClickLookAtPoint = point[:3].astype(np.float32)
 
     def _shouldShowRightClickLookAtMenu(self, releasePos:QPoint) -> bool:
-        if self._rightClickLookAtPressPos is None or self._rightClickLookAtPoint is None:
+        if self._rightClickLookAtPressPos is None:
+            return False
+        if self._rightClickLookAtPoint is None and self._rightClickMaterialRay is None:
             return False
         if self.canvas2d_enabled:
             return False
@@ -2253,10 +2478,62 @@ class GLWidget(QOpenGLWidget):
         return (releasePos - self._rightClickLookAtPressPos).manhattanLength() <= dragDistance
 
     def _showRightClickLookAtMenu(self, globalPos:QPoint):
-        if self._rightClickLookAtPoint is None:
+        from .picking import pick_mesh
+        hit = None
+        if self._rightClickMaterialRay is not None:
+            hit = pick_mesh(self._objectList, *self._rightClickMaterialRay)
+        point = self._rightClickLookAtPoint
+        if point is None and hit is not None:
+            point = hit[2]
+        if point is None:
             return
 
-        self._viewContextMenu.popupLookAtPoint(globalPos, self._rightClickLookAtPoint)
+        self._viewContextMenu.popupLookAtPoint(globalPos, point, hit[:2] if hit else None)
+
+    def _materialRayAt(self, position):
+        """Unproject the clicked pixel using the last displayed camera matrices."""
+        if self.canvas2d_enabled or self._pickViewProjection is None:
+            return None
+        x, y = int(position.x() * self.pixelRatio), int(position.y() * self.pixelRatio)
+        if not (0 <= x < self._rawWindowW and 0 <= y < self._rawWindowH):
+            return None
+        ndc_x = 2.0 * (x + 0.5) / self._rawWindowW - 1.0
+        ndc_y = 1.0 - 2.0 * (y + 0.5) / self._rawWindowH
+        try:
+            inverse = np.linalg.inv(self._pickViewProjection)
+            points = [inverse @ np.array([ndc_x, ndc_y, z, 1.0]) for z in (-1.0, 1.0)]
+            if any(abs(point[3]) < 1e-12 for point in points):
+                return None
+            points = tuple(point[:3] / point[3] for point in points)
+            return points if all(np.all(np.isfinite(point)) for point in points) else None
+        except np.linalg.LinAlgError:
+            return None
+
+    def setMaterialEditor(self, callback):
+        """Route viewport material edits through the application's property store."""
+        self._materialEditor = callback
+
+    def _hasMaterialTarget(self, object_id, mesh):
+        obj = self._objectList.get(object_id)
+        return obj is not None and any(leaf is mesh for leaf in self._iterSceneLeaves([obj]))
+
+    def _applyPickedMaterial(self, object_id, mesh, material):
+        if not self._hasMaterialTarget(object_id, mesh):
+            return False
+        mesh.setProp('rt_material', material)
+        self.update()
+        return True
+
+    def _editRightClickMaterial(self, target):
+        object_id, mesh = target
+        if not self._hasMaterialTarget(object_id, mesh):
+            return
+        if self._materialEditor is not None:
+            self._materialEditor(object_id, mesh)
+        else:
+            from ui.rtMaterialDialog import edit_raytracing_material
+            edit_raytracing_material(mesh, self, apply=lambda material:
+                                    self._applyPickedMaterial(object_id, mesh, material))
 
     def _lookAtRightClickPoint(self, point):
         if point is None:
@@ -2265,6 +2542,7 @@ class GLWidget(QOpenGLWidget):
         self.camera.translateTo(float(point[0]), float(point[1]), float(point[2]), isAnimated=True, isEmit=True)
         self._rightClickLookAtPressPos = None
         self._rightClickLookAtPoint = None
+        self._rightClickMaterialRay = None
         self.update()
 
 
@@ -2274,6 +2552,7 @@ class GLWidget(QOpenGLWidget):
         self._directRightDragAfterCanvas2DExit = False
         self._rightClickLookAtPressPos = None
         self._rightClickLookAtPoint = None
+        self._rightClickMaterialRay = None
         self._viewContextMenu.clearLookAtPoint()
         self.camera.updateTransform(isAnimated=True, isEmit=False)
         self.update()
@@ -2661,6 +2940,9 @@ class GLWidget(QOpenGLWidget):
 
     def __del__(self, ):
         try:
-            self.reset()
+            # GC can run during another widget's paint. Do not switch its
+            # context or call Qt UI methods after this widget was destroyed.
+            for obj in getattr(self, '_objectList', {}).values():
+                obj.cleanup()
         except:
             ...

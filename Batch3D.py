@@ -905,6 +905,10 @@ class dataParser:
             errShape = v['vertex'].shape
             raise ValueError(f'Vertex format error: vertex shape must be (N, 3), (N, 6), (N, 7), (N, 9) or (N, 10) but got {errShape}')
 
+        if 'rt_material' in v:
+            from glw.raytracing import validate_material
+            obj.setProp('rt_material_source', validate_material(v['rt_material']))
+
         return obj, k, obj.mainColors, False
 
     @staticmethod
@@ -953,6 +957,10 @@ class dataParser:
                     faceNorm=False
                     )
 
+
+            if isinstance(getattr(v, 'metadata', None), dict) and 'b3d_rt_material' in v.metadata:
+                from glw.raytracing import validate_material
+                obj.setProp('rt_material_source', validate_material(v.metadata['b3d_rt_material']))
 
             main_colors = obj.mainColors
             return obj, k, main_colors, False
@@ -1175,6 +1183,7 @@ class App(QMainWindow):
         old_object_table.hide()
         old_object_table.deleteLater()
         self.ui.tableWidget_obj.objectPropsChanged.connect(self.ui.openGLWidget.setObjectProps)
+        self.ui.openGLWidget.setMaterialEditor(self._editViewportMaterial)
         self._setupResizablePanel()
 
         self.ui.tableWidget.setBorderVisible(True)
@@ -1205,11 +1214,15 @@ class App(QMainWindow):
         self.tableCurrentHoverItem = None
 
         self.tableObjectWidgetMenu = RoundMenu(parent=self)
+        self._contextMaterialTarget = None
+        self.tableObjectWidgetMaterialAction = Action(text='Material…', parent=self)
+        self.tableObjectWidgetMaterialAction.triggered.connect(self._editObjectMenuMaterial)
         self.tableObjectWidgetDeleteAction = Action(FIF.BROOM, 'Clear all', self)
         self.tableObjectWidgetDeleteAction.triggered.connect(self.clear)
-        self.tableObjectWidgetMenu.addAction(self.tableObjectWidgetDeleteAction)
+        self.tableObjectWidgetMenu.addActions([
+            self.tableObjectWidgetMaterialAction, self.tableObjectWidgetDeleteAction])
         self.ui.tableWidget_obj.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.ui.tableWidget_obj.customContextMenuRequested.connect(lambda pos: self.tableObjectWidgetMenu.popup(self.ui.tableWidget_obj.mapToGlobal(pos)))
+        self.ui.tableWidget_obj.customContextMenuRequested.connect(self._popObjectTableMenu)
 
         self.ui.tableWidget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.ui.tableWidget.customContextMenuRequested.connect(self._popFileTableMenu)
@@ -1615,6 +1628,36 @@ class App(QMainWindow):
                 self.ui.tableWidget.setItem(0, 1, mtime_weight)
             self.ui.tableWidget.setRowHidden(
                 self.ui.tableWidget.row(event_widget), not self._fileFilterMatcher(text))
+
+    def _popObjectTableMenu(self, position):
+        table = self.ui.tableWidget_obj
+        self._contextMaterialTarget = table.material_target_at(position)
+        self.tableObjectWidgetMaterialAction.setEnabled(self._contextMaterialTarget is not None)
+        self.tableObjectWidgetMenu.popup(table.viewport().mapToGlobal(position))
+
+    def _editObjectMenuMaterial(self):
+        target = self._contextMaterialTarget
+        self._contextMaterialTarget = None
+        if target is not None:
+            view = self.ui.openGLWidget
+            self.ui.tableWidget_obj.edit_raytracing_material(
+                *target, is_current=lambda: view._hasMaterialTarget(*target))
+
+    def _editViewportMaterial(self, object_id, mesh):
+        table = self.ui.tableWidget_obj
+        record = table._objects.get(object_id)
+        if record is not None and record.get('obj') is mesh:
+            table.setCurrentItem(record['item'])
+            table.scrollToItem(record['item'])
+            table.edit_raytracing_material(
+                object_id, mesh, is_current=lambda:
+                self.ui.openGLWidget._hasMaterialTarget(object_id, mesh))
+            return
+        # Direct GL objects and individual UnionObject leaves have no tree row.
+        from ui.rtMaterialDialog import edit_raytracing_material
+        view = self.ui.openGLWidget
+        edit_raytracing_material(mesh, view, apply=lambda material:
+                                view._applyPickedMaterial(object_id, mesh, material))
 
     def resetObjPropsTable(self, keys=None):
         self.ui.tableWidget_obj.begin_update(keys)
@@ -2790,7 +2833,7 @@ class App(QMainWindow):
 
         self.ui.tool.setStyleSheet(
             '''
-            QWidget
+            QWidget#tool
             {{
             background-color:{0};
             border-radius:10px;

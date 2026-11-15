@@ -48,10 +48,10 @@ class Ui_MainWindow(object):
         sizePolicy.setHeightForWidth(self.tool.sizePolicy().hasHeightForWidth())
         self.tool.setSizePolicy(sizePolicy)
         self.tool.setMaximumSize(QSize(370, 16777215))
-        self.tool.setStyleSheet(u"\n"
+        self.tool.setStyleSheet(u"QWidget#tool {\n"
 "background-color: rgb(32, 30, 28);\n"
 "border-radius:10px;\n"
-"")
+"}")
         self.verticalLayout = QVBoxLayout(self.tool)
         self.verticalLayout.setObjectName(u"verticalLayout")
         self.horizontalLayout = QHBoxLayout()

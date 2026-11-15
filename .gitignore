@@ -176,3 +176,6 @@ b3d*/
 .batch3d/
 ssh.key
 ssh-passwords.enc
+
+# Generated optional OptiX device code (rebuild with tools/build_optix.py)
+glw/optix/*.ptx

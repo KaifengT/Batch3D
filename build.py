@@ -3,8 +3,22 @@ import os
 import subprocess
 import sys
 import shutil
+import argparse
+from pathlib import Path
 
-def compile_app():
+def validate_optix_artifacts():
+    """Require the extension built for this interpreter before an RTX package."""
+    import importlib.machinery
+    glw = Path(__file__).resolve().parent / 'glw'
+    binaries = [glw / ('_optix' + suffix)
+                for suffix in importlib.machinery.EXTENSION_SUFFIXES]
+    if not any(file.is_file() for file in binaries) or not (glw / 'optix' / 'pathtracer.ptx').is_file():
+        raise RuntimeError('Build the optional renderer first: python tools/build_optix.py')
+
+
+def compile_app(with_optix=False):
+    if with_optix:
+        validate_optix_artifacts()
     print(sys.executable)
     cmd = [
         sys.executable,
@@ -30,14 +44,26 @@ def compile_app():
         "--windows-icon-from-ico=icon.ico",
         "Batch3D.py"
     ]
+    # The extension is loaded lazily at runtime; include it explicitly so
+    # Nuitka also discovers its non-driver runtime dependencies.
+    if with_optix:
+        cmd.insert(-1, '--include-module=glw._optix')
     return subprocess.run(cmd)
     
 
-def post_build_copy():
+def post_build_copy(with_optix=False):
+    if with_optix:
+        validate_optix_artifacts()
     dist_dir = "Batch3D.dist"
     if not os.path.exists(dist_dir):
         print(f"Warning: Output directory '{dist_dir}' not found. Build might have skipped or failed.")
         return
+
+    # Never follow a redirected output directory when replacing staged files.
+    workspace = Path.cwd().resolve()
+    dist_root = Path(dist_dir).resolve()
+    if dist_root.parent != workspace or Path(dist_dir).is_symlink():
+        raise RuntimeError('Build output must be Batch3D.dist directly inside the workspace')
 
     files_to_copy = [
         "ui",
@@ -46,7 +72,9 @@ def post_build_copy():
         "trimesh",
         "README.md",
         "icon.ico",
-        "b3d.pyi"
+        "b3d.pyi",
+        "docs/raytracing.md",
+        "native/optix/THIRD_PARTY_NOTICES.md",
     ]
     
     print(f"\n[Post-Build] Copying additional files to {dist_dir}...")
@@ -61,8 +89,14 @@ def post_build_copy():
         try:
             if os.path.isdir(src):
                 if os.path.exists(dst):
+                    target = Path(dst).resolve()
+                    if not target.is_relative_to(dist_root) or target == dist_root or Path(dst).is_symlink():
+                        raise RuntimeError(f'Unsafe build output directory: {dst}')
                     shutil.rmtree(dst)
-                shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+                ignored = ['__pycache__']
+                if item == 'glw' and not with_optix:
+                    ignored.extend(['_optix*.pyd', 'optix'])
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*ignored))
                 print(f"  [Dir ] Copied {item}")
             else:
                 dst_folder = os.path.dirname(dst)
@@ -72,8 +106,14 @@ def post_build_copy():
                 print(f"  [File] Copied {item}")
         except Exception as e:
             print(f"  [Error] Failed to copy {item}: {e}")
+            raise
     print("[Post-Build] Finished.\n")
 
 if __name__ == "__main__":
-    compile_app()
-    post_build_copy()
+    parser = argparse.ArgumentParser(description='Build Batch3D, optionally including its RTX renderer.')
+    parser.add_argument('--with-optix', action='store_true', help='Include the prebuilt optional OptiX backend')
+    args = parser.parse_args()
+    result = compile_app(with_optix=args.with_optix)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    post_build_copy(with_optix=args.with_optix)

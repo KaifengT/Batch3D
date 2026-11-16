@@ -27,7 +27,12 @@ def main() -> int:
     if platform.system() != 'Windows' or platform.architecture()[0] != '64bit' or sys.version_info[:2] != (3, 10):
         parser.error('Use the Windows x64 Python 3.10 interpreter used by Batch3D')
     repo = Path(__file__).resolve().parents[1]
-    build = args.build_dir or repo / 'native' / 'optix' / 'build'
+    # Resolve user paths against the invoking shell's cwd before CMake treats
+    # package/SDK paths as cache entries relative to its own directories.
+    build = (args.build_dir or repo / 'native' / 'optix' / 'build').expanduser().resolve()
+    args.optix_root = args.optix_root.expanduser().resolve()
+    if args.cuda_root is not None:
+        args.cuda_root = args.cuda_root.expanduser().resolve()
     if not (args.optix_root / 'include' / 'optix.h').is_file():
         parser.error('OptiX 9.0 SDK was not found; specify --optix-root')
     pybind_dir = args.pybind11_dir
@@ -41,6 +46,10 @@ def main() -> int:
                 pybind_dir = local
             else:
                 parser.error('Install pybind11==2.13.6 into this interpreter, or supply --pybind11-dir')
+    pybind_dir = pybind_dir.expanduser().resolve()
+    if not any((pybind_dir / name).is_file() for name in ('pybind11Config.cmake', 'pybind11-config.cmake')):
+        parser.error(f'pybind11 CMake configuration was not found in {pybind_dir}; '
+                     'supply --pybind11-dir pointing to the directory containing pybind11Config.cmake')
     configure = [str(args.cmake), '-S', str(repo / 'native' / 'optix'), '-B', str(build),
                  '-G', 'Visual Studio 17 2022', '-A', 'x64',
                  f'-DPython_EXECUTABLE={sys.executable}', f'-DOPTIX_ROOT={args.optix_root}',

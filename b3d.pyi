@@ -512,8 +512,11 @@ class GLWidget(QOpenGLWidget):
                 Available properties include:
                 - 'size': Size of the object (float).
                 - 'isShow': Visibility of the object (boolean).
-                - 'rt_material': Partial base_color/transmission/ior/roughness/metallic overrides; None clears them.
-                  base_color is normalized sRGB RGB and preserves source alpha.
+                - 'rt_material': Partial base_color/transmission/ior/roughness/metallic/
+                  emission_color/emission_strength overrides; None clears them. RT only.
+                  Both colors are normalized sRGB RGB; base_color preserves source alpha.
+                  emission_color replaces source emission RGB and texture;
+                  emission_strength is a nonnegative multiplier (0 disables emission).
                   Unspecified fields inherit from input material, then the original material.
                 - 'transform': Transformation matrix of the object (4x4 numpy array), same as the one used in setObjTransform.
         Returns:
@@ -562,10 +565,12 @@ class GLWidget(QOpenGLWidget):
         ...
 
     def setPathTraceLighting(self, lighting: Optional[dict] = None, **kwargs) -> None:
-        """Update environment_enabled, sRGB environment color/intensity, studio_enabled, and point_lights.
+        """Update environment, studio_enabled, preview_enabled, and typed lights (point/spot/area).
 
-        Each light has position (scene units), optional name, sRGB color, nonnegative
-        intensity and radius (scene units), and enabled. Point irradiance falls as I/d^2.
+        Each light has type, position (scene units), name, sRGB color, intensity and enabled.
+        Point uses radius. Spot uses direction and inner_angle/outer_angle (half-cone degrees).
+        Area uses direction, width, height, roll (degrees), two_sided; intensity is radiance.
+        Point/spot irradiance falls as I/d^2. Legacy point_lights input remains accepted.
         """
         ...
 
@@ -763,8 +768,10 @@ class b3d(QMainWindow):
         key: top-level name or tuple of original dictionary keys, e.g.
             ('group1', 'pcd1') or ('group2', 'nested').
         props: 'isShow' controls visibility; 'size' applies to adjustable leaves.
-            'rt_material' sets partial base_color/transmission/ior/roughness/metallic
-            overrides on meshes; None clears them. Overrides survive reloads.
+            'rt_material' sets partial base_color/transmission/ior/roughness/metallic/
+            emission_color/emission_strength overrides on meshes for RT only;
+            None clears them. Overrides survive reloads. emission_color is sRGB RGB
+            and replaces the emissive texture; strength-only edits retain the texture.
             Group visibility overwrites all descendant states. Members can then
             be toggled independently without a separate parent visibility mask.
         """

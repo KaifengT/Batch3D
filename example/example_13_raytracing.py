@@ -89,14 +89,13 @@ def show_scene(viewer):
     viewer.GL.setPathTraceLighting(
         environment_color=[1.0, 247 / 255, 230 / 255], environment_intensity=0.55,
         studio_enabled=True,
-        point_lights=[{
-            "name": "暖色补光", "position": [-1.5, -3.0, 3.8],
+        lights=[{
+            "name": "warm_light", "position": [-1.5, -3.0, 3.8],
             "color": [1.0, 0.78, 0.55], "intensity": 18.0,
             "radius": 0.35, "enabled": True,
         }],
     )
     viewer.GL.setRenderEngine("pathtrace")
-    print("光线追踪请求已提交；设置菜单和画面状态显示实际引擎、进度及回退原因。")
 
 
 if __name__ == "__script__":

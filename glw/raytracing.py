@@ -26,37 +26,38 @@ GLASS_MATERIAL = {
 _MATERIAL_RANGES = {
     "transmission": (0.0, 1.0), "ior": (1.0, 3.0),
     "roughness": (0.0, 1.0), "metallic": (0.0, 1.0),
+    "emission_strength": (0.0, float(np.finfo(np.float32).max)),
 }
 
 
 def validate_material(value):
-    """Validate partial overrides; base_color is sRGB RGB and preserves source alpha."""
+    """Validate RT-only overrides; both color fields use sRGB RGB in [0, 1]."""
     if value is None:
         return None
     if not isinstance(value, Mapping):
         raise TypeError("rt_material must be a mapping or None")
-    unknown = set(value) - (set(_MATERIAL_RANGES) | {"base_color"})
+    unknown = set(value) - (set(_MATERIAL_RANGES) | {"base_color", "emission_color"})
     if unknown:
         raise ValueError("Unknown rt_material fields: " + ", ".join(sorted(unknown)))
     result = {}
     for key, item in value.items():
-        if key == "base_color":
+        if key in ("base_color", "emission_color"):
             if isinstance(item, (str, bytes)):
-                raise TypeError("rt_material.base_color must contain three numeric sRGB values")
+                raise TypeError(f"rt_material.{key} must contain three numeric sRGB values")
             color = np.asarray(item, dtype=object)
             if color.ndim != 1 or len(color) != 3:
-                raise ValueError("rt_material.base_color must contain three sRGB values")
+                raise ValueError(f"rt_material.{key} must contain three sRGB values")
             channels = []
             for channel in color:
                 if isinstance(channel, (bool, np.bool_, str, bytes)) or not np.isscalar(channel):
-                    raise TypeError("rt_material.base_color channels must be numbers")
+                    raise TypeError(f"rt_material.{key} channels must be numbers")
                 number = float(channel)
                 if not math.isfinite(number) or not 0.0 <= number <= 1.0:
-                    raise ValueError("rt_material.base_color channels must be between 0 and 1")
+                    raise ValueError(f"rt_material.{key} channels must be between 0 and 1")
                 channels.append(number)
             result[key] = channels
             continue
-        if isinstance(item, (bool, str)) or not np.isscalar(item):
+        if isinstance(item, (bool, np.bool_, str, bytes)) or not np.isscalar(item):
             raise TypeError(f"rt_material.{key} must be a number")
         number = float(item)
         low, high = _MATERIAL_RANGES[key]
@@ -190,10 +191,27 @@ def material_for_mesh(mesh):
     base = np.ones(4, dtype=np.float32)
     metallic, roughness = 0.0, 0.5
     base_texture = mr_texture = None
+    emission_color = np.zeros(3, dtype=np.float32)
+    emission_strength = 1.0
+    emission_texture = None
+    double_sided = False
     alpha_mode = None
     cutoff = 0.5
     if is_pbr:
         base = _rgba(getattr(source, "baseColorFactor", None))
+        # glTF emissiveFactor is linear, unlike its sRGB emissiveTexture.
+        # Keep strength separate so HDR emission is never clipped as a color.
+        factor = getattr(source, "emissiveFactor", None)
+        if factor is not None:
+            emission_color = np.asarray(factor, dtype=np.float32).reshape(-1)
+            if (len(emission_color) != 3 or not np.all(np.isfinite(emission_color))
+                    or np.any(emission_color < 0) or np.any(emission_color > 1)):
+                raise ValueError("emissiveFactor must contain three linear values between 0 and 1")
+            emission_color = emission_color.copy()
+        strength = getattr(source, "emissiveStrength", None)
+        if strength is not None:
+            emission_strength = validate_material({"emission_strength": strength})["emission_strength"]
+        double_sided = bool(getattr(source, "doubleSided", False))
         metallic_value = getattr(source, "metallicFactor", None)
         roughness_value = getattr(source, "roughnessFactor", None)
         metallic = float(1.0 if metallic_value is None else metallic_value)
@@ -201,6 +219,7 @@ def material_for_mesh(mesh):
         if getattr(mesh, "texcoord", None) is not None:
             base_texture = _texture(getattr(source, "baseColorTexture", None))
             mr_texture = _texture(getattr(source, "metallicRoughnessTexture", None))
+            emission_texture = _texture(getattr(source, "emissiveTexture", None))
         alpha_mode = getattr(source, "alphaMode", None)
         cutoff_value = getattr(source, "alphaCutoff", None)
         cutoff = float(0.5 if cutoff_value is None else cutoff_value)
@@ -215,6 +234,10 @@ def material_for_mesh(mesh):
                                       0.0, 1.0))
     overrides = _material_overrides(mesh)
     color_override = overrides.pop("base_color", None)
+    emission_override = overrides.pop("emission_color", None)
+    if emission_override is not None:
+        emission_color = srgb_to_linear(emission_override)
+        emission_texture = None
     if color_override is not None:
         # Replace source RGB, retaining coverage from every original alpha channel.
         base = base.copy()
@@ -233,6 +256,10 @@ def material_for_mesh(mesh):
         "alpha_cutoff": float(np.clip(cutoff, 0.0, 1.0)),
         "base_color_texture": base_texture,
         "metallic_roughness_texture": mr_texture,
+        "emission_color": emission_color,
+        "emission_strength": emission_strength,
+        "emission_texture": emission_texture,
+        "double_sided": double_sided,
     }
     result.update(overrides)
     colors = getattr(mesh, "rt_source_color", getattr(mesh, "color", None))
@@ -252,8 +279,10 @@ def material_for_mesh(mesh):
 def _material_signature(mesh):
     material = getattr(mesh, "material", None)
     scalar_names = ("baseColorFactor", "metallicFactor", "roughnessFactor",
-                    "alphaMode", "alphaCutoff", "diffuse", "glossiness")
-    texture_names = ("baseColorTexture", "metallicRoughnessTexture", "image")
+                    "alphaMode", "alphaCutoff", "diffuse", "glossiness",
+                    "emissiveFactor", "emissiveStrength", "doubleSided")
+    texture_names = ("baseColorTexture", "metallicRoughnessTexture", "image",
+                     "emissiveTexture")
     return (
         id(material),
         tuple((name, _freeze(getattr(material, name, None))) for name in scalar_names),

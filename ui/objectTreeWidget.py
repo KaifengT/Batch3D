@@ -58,6 +58,10 @@ class ObjectTreeWidget(TreeWidget):
         self._items = {}
         self._buttons = {}
         self._object_ids_by_path = {}
+        self._members_by_path = {}
+        self._visible_by_path = {}
+        self._pending_widgets = {}
+        self._updates_were_enabled = True
         self._stale = set()
         self._updating = False
         self._removed_during_update = []
@@ -158,6 +162,52 @@ class ObjectTreeWidget(TreeWidget):
         button.setChecked(checked)
         button.blockSignals(blocked)
 
+    def updateEditorGeometries(self):
+        # Qt revisits every index widget after each inserted row. During a
+        # scene transaction the final layout is sufficient, including old rows.
+        if not getattr(self, '_updating', False):
+            super().updateEditorGeometries()
+
+    def _set_item_widget(self, path, column, widget):
+        if self._updating:
+            previous = self._pending_widgets.get((path, column))
+            if previous is not None and previous is not widget:
+                previous.deleteLater()
+            self._pending_widgets[path, column] = widget
+        else:
+            self.setItemWidget(self._items[path], column, widget)
+
+    def _remove_item_widget(self, path, column):
+        widget = self._pending_widgets.pop((path, column), None)
+        if widget is not None:
+            widget.deleteLater()
+        self.removeItemWidget(self._items[path], column)
+
+    def _flush_item_widgets(self):
+        pending, self._pending_widgets = self._pending_widgets, {}
+        for (path, column), widget in pending.items():
+            item = self._items.get(path)
+            if item is not None:
+                self.setItemWidget(item, column, widget)
+            else:
+                widget.deleteLater()
+
+    def _index_object(self, object_id, record, remove=False):
+        path = record['path']
+        visible = int(record['isShow'])
+        for length in range(len(path) + 1):
+            prefix = path[:length]
+            if remove:
+                members = self._members_by_path[prefix]
+                members.pop(object_id, None)
+                self._visible_by_path[prefix] -= visible
+                if not members:
+                    self._members_by_path.pop(prefix)
+                    self._visible_by_path.pop(prefix)
+            else:
+                self._members_by_path.setdefault(prefix, {})[object_id] = None
+                self._visible_by_path[prefix] = self._visible_by_path.get(prefix, 0) + visible
+
     def _new_item(self, path, parent=None):
         item = QTreeWidgetItem()
         item.setText(1, str(path[-1]))
@@ -182,7 +232,7 @@ class ObjectTreeWidget(TreeWidget):
             lambda checked, item_path=path: self._on_button_toggled(item_path, checked)
         )
         self._buttons[path] = button
-        self.setItemWidget(item, 0, button)
+        self._set_item_widget(path, 0, button)
         return item
 
     @staticmethod
@@ -243,8 +293,8 @@ class ObjectTreeWidget(TreeWidget):
             if conflicts:
                 self.remove_objects(conflicts)
             parent = self._ensure_group(path[:-1]) if len(path) > 1 else None
-            siblings = self.object_ids(path[:-1]) if parent is not None else []
-            visible = not siblings or any(self._objects[key]['isShow'] for key in siblings)
+            siblings = self._members_by_path.get(path[:-1]) if parent is not None else None
+            visible = not siblings or self._visible_by_path[path[:-1]] > 0
             item = self._new_item(path, parent)
             record = {
                 'path': path,
@@ -264,9 +314,11 @@ class ObjectTreeWidget(TreeWidget):
                 record['size'] = int(getattr(obj, 'size', self.DEFAULT_SIZE))
             self._objects[object_id] = record
             self._object_ids_by_path[path] = object_id
+            self._index_object(object_id, record)
             label = QLabel(str(path[-1]), self)
             label.setToolTip(item.toolTip(1))
-            self.setItemWidget(item, 1, label)
+            record['label'] = label
+            self._set_item_widget(path, 1, label)
         else:
             record['source_path'] = tuple(source_path) if source_path is not None else path
             if adjustable and record['slider'] is None:
@@ -274,7 +326,7 @@ class ObjectTreeWidget(TreeWidget):
 
         record['obj'] = obj
         item = record['item']
-        self.itemWidget(item, 1).setStyleSheet(self._label_style(colors))
+        record['label'].setStyleSheet(self._label_style(colors))
         if adjustable and record['slider'] is None:
             slider = Slider(Qt.Orientation.Horizontal, self)
             slider.setMaximumHeight(24)
@@ -287,9 +339,9 @@ class ObjectTreeWidget(TreeWidget):
                 lambda value, key=object_id: self._on_size_changed(key, value)
             )
             record['slider'] = slider
-            self.setItemWidget(item, 2, slider)
+            self._set_item_widget(path, 2, slider)
         elif not adjustable and record['slider'] is not None:
-            self.removeItemWidget(item, 2)
+            self._remove_item_widget(path, 2)
             record['slider'] = None
             record['size'] = self.DEFAULT_SIZE
 
@@ -303,8 +355,7 @@ class ObjectTreeWidget(TreeWidget):
         if path is None:
             return list(self._objects)
         path = tuple(path)
-        return [key for key, record in self._objects.items()
-                if record['path'][:len(path)] == path]
+        return list(self._members_by_path.get(path, ()))
 
     def object_path(self, object_id):
         record = self._objects.get(object_id)
@@ -328,16 +379,16 @@ class ObjectTreeWidget(TreeWidget):
         for path in self._items:
             if path in self._object_ids_by_path:
                 continue
-            ids = self.object_ids(path)
-            visible = sum(bool(self._objects[key]['isShow']) for key in ids)
-            mixed = 0 < visible < len(ids)
+            count = len(self._members_by_path.get(path, ()))
+            visible = self._visible_by_path.get(path, 0)
+            mixed = 0 < visible < count
             button = self._buttons[path]
-            self._set_checked(button, visible == len(ids))
-            button.setIcon(FIF.VIEW if visible or not ids else FIF.HIDE)
+            self._set_checked(button, visible == count)
+            button.setIcon(FIF.VIEW if visible or not count else FIF.HIDE)
             button.setMixed(mixed)
             button.setToolTip(
                 'Mixed visibility; show entire group' if mixed else
-                ('Hide entire group' if visible or not ids else 'Show entire group')
+                ('Hide entire group' if visible or not count else 'Show entire group')
             )
 
     def _on_button_toggled(self, path, checked):
@@ -355,7 +406,12 @@ class ObjectTreeWidget(TreeWidget):
             from glw.raytracing import validate_material
             record['rt_material'] = validate_material(props['rt_material'])
         if 'isShow' in props:
-            record['isShow'] = bool(props['isShow'])
+            visible = bool(props['isShow'])
+            difference = int(visible) - int(record['isShow'])
+            if difference:
+                for length in range(len(record['path']) + 1):
+                    self._visible_by_path[record['path'][:length]] += difference
+            record['isShow'] = visible
             self._set_leaf_button(record)
         if 'size' in props and record['slider'] is not None:
             slider = record['slider']
@@ -388,29 +444,41 @@ class ObjectTreeWidget(TreeWidget):
 
     def begin_update(self, keys=None):
         """Mark leaves stale, optionally only under selected top-level raw keys."""
+        if not self._updating:
+            self._updates_were_enabled = self.updatesEnabled()
+            self.setUpdatesEnabled(False)
         self._updating = True
         self._removed_during_update = []
         if keys is None:
             self._stale = set(self._objects)
         else:
-            keys = list(keys) if isinstance(keys, (list, tuple, set)) else [keys]
+            keys = set(keys) if isinstance(keys, (list, tuple, set)) else {keys}
             self._stale = {
                 key for key, record in self._objects.items()
                 if record['source_path'] and record['source_path'][0] in keys
             }
 
     def end_update(self):
-        self.remove_objects(list(self._stale))
-        removed = list(dict.fromkeys(
-            key for key in self._removed_during_update if key not in self._objects
-        ))
-        self._stale.clear()
-        self._removed_during_update = []
-        self._updating = False
-        self._refresh_group_states()
-        return removed
+        try:
+            self.remove_objects(list(self._stale))
+            removed = list(dict.fromkeys(
+                key for key in self._removed_during_update if key not in self._objects
+            ))
+            self._stale.clear()
+            self._removed_during_update = []
+            self._flush_item_widgets()
+            self._refresh_group_states()
+            return removed
+        finally:
+            self._updating = False
+            self.updateEditorGeometries()
+            self.setUpdatesEnabled(self._updates_were_enabled)
 
     def _detach_item(self, path):
+        for column in range(self.columnCount()):
+            widget = self._pending_widgets.pop((path, column), None)
+            if widget is not None:
+                widget.deleteLater()
         item = self._items.pop(path)
         self._buttons.pop(path, None)
         parent = item.parent()
@@ -426,6 +494,7 @@ class ObjectTreeWidget(TreeWidget):
             if record is None:
                 continue
             path = record['path']
+            self._index_object(object_id, record, remove=True)
             self._object_ids_by_path.pop(path, None)
             self._detach_item(path)
             self._stale.discard(object_id)
@@ -441,11 +510,18 @@ class ObjectTreeWidget(TreeWidget):
         return removed
 
     def clear(self):
+        for widget in self._pending_widgets.values():
+            widget.deleteLater()
+        self._pending_widgets.clear()
         super().clear()
         self._objects.clear()
         self._items.clear()
         self._buttons.clear()
         self._object_ids_by_path.clear()
+        self._members_by_path.clear()
+        self._visible_by_path.clear()
         self._stale.clear()
         self._removed_during_update = []
+        if self._updating:
+            self.setUpdatesEnabled(self._updates_were_enabled)
         self._updating = False

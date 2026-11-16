@@ -1,13 +1,13 @@
 from PySide6.QtCore import Qt, QObject, Signal, QSize
 from PySide6.QtWidgets import (QFrame, QVBoxLayout, QHBoxLayout, QSizePolicy,
-                               QSpacerItem, QDialog, QFormLayout, QListWidgetItem)
+                               QSpacerItem, QDialog, QFormLayout, QListWidgetItem, QWidget)
 from PySide6.QtGui import QKeySequence, QColor, QIcon, QPainter, QPixmap
 import copy
 import webbrowser
 from qfluentwidgets import (Action, BodyLabel, DropDownToolButton, SegmentedWidget, RoundMenu, \
                             SpinBox, DoubleSpinBox, CompactDoubleSpinBox, SwitchButton, Slider, ComboBox,
                             PushButton, PrimaryPushButton, CheckBox, LineEdit, ListWidget,
-                            SimpleCardWidget, SubtitleLabel, ColorDialog)
+                            SimpleCardWidget, SubtitleLabel, ColorDialog, ScrollArea)
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets.common.style_sheet import CustomStyleSheet
 from ui.renderProgress import RenderProgressRing
@@ -115,6 +115,7 @@ class PathTraceLightingDialog(QDialog):
     """Edit a local lighting draft; only Apply/OK emits a validated copy."""
 
     lightingApplied = Signal(dict)
+    lightingPreviewChanged = Signal(object)
 
     def __init__(self, lighting, parent=None):
         super().__init__(parent)
@@ -126,12 +127,13 @@ class PathTraceLightingDialog(QDialog):
             "QDialog#pathTraceLightingDialog { background: #f3f3f3; }",
             "QDialog#pathTraceLightingDialog { background: #202020; }")
         style.apply(self)
-        self.setMinimumSize(780, 540)
-        self.resize(820, 560)
+        self.setMinimumSize(860, 540)
+        self.resize(900, 720)
         self._loading = False
         self._lights = []
         self._selected = -1
         self._initial = validate_lighting(lighting)
+        self._last_valid_preview = copy.deepcopy(self._initial)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -172,6 +174,12 @@ class PathTraceLightingDialog(QDialog):
         left.setContentsMargins(14, 14, 14, 14)
         left.setSpacing(12)
         left.addWidget(SubtitleLabel("Lights", lights))
+        self.preview_enabled = SwitchButton(lights)
+        self.preview_enabled.setOnText("Preview lights")
+        self.preview_enabled.setOffText("Preview lights")
+        self.preview_enabled.setAccessibleName("Preview lights")
+        self.preview_enabled.checkedChanged.connect(self._emit_preview)
+        left.addWidget(self.preview_enabled)
         self.light_list = ListWidget(lights)
         self.light_list.setMinimumWidth(190)
         self.light_list.currentRowChanged.connect(self._select_light)
@@ -188,8 +196,18 @@ class PathTraceLightingDialog(QDialog):
         content.addWidget(lights, 2)
 
         self.light_editor = SimpleCardWidget(self)
-        editor_layout = QVBoxLayout(self.light_editor)
-        editor_layout.setContentsMargins(16, 14, 16, 16)
+        card_layout = QVBoxLayout(self.light_editor)
+        card_layout.setContentsMargins(4, 4, 4, 4)
+        self.editor_scroll = ScrollArea(self.light_editor)
+        self.editor_scroll.setWidgetResizable(True)
+        self.editor_scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; }")
+        editor_content = QWidget()
+        editor_content.setObjectName("lightingEditorContent")
+        editor_content.setStyleSheet("QWidget#lightingEditorContent { background: transparent; }")
+        self.editor_scroll.setWidget(editor_content)
+        card_layout.addWidget(self.editor_scroll)
+        editor_layout = QVBoxLayout(editor_content)
+        editor_layout.setContentsMargins(12, 10, 12, 12)
         editor_layout.setSpacing(16)
         editor_header = QHBoxLayout()
         editor_header.addWidget(SubtitleLabel("Light", self.light_editor))
@@ -205,6 +223,10 @@ class PathTraceLightingDialog(QDialog):
         self.light_name = LineEdit(self.light_editor)
         self.light_name.setPlaceholderText("Light name")
         form.addRow(BodyLabel("Name", self.light_editor), self.light_name)
+        self.light_type = ComboBox(self.light_editor)
+        self.light_type.addItems(["Point", "Spot", "Area"])
+        self.light_type.currentIndexChanged.connect(self._change_light_type)
+        form.addRow(BodyLabel("Type", self.light_editor), self.light_type)
         self.position = []
         position_row = QHBoxLayout()
         position_row.setSpacing(8)
@@ -220,7 +242,46 @@ class PathTraceLightingDialog(QDialog):
         self.light_intensity = self._number(0.0, 1000000.0, .25)
         form.addRow(BodyLabel("Intensity", self.light_editor), self.light_intensity)
         self.light_radius = self._number(0.0, 1000000.0, .05)
-        form.addRow(BodyLabel("Radius", self.light_editor), self.light_radius)
+        self._type_rows = []
+
+        def type_row(label, field, kinds):
+            title = BodyLabel(label, self.light_editor)
+            form.addRow(title, field)
+            self._type_rows.append((title, field, kinds))
+
+        type_row("Radius", self.light_radius, {"point"})
+        self.direction = []
+        direction_widget = QWidget(self.light_editor)
+        direction_layout = QHBoxLayout(direction_widget)
+        direction_layout.setContentsMargins(0, 0, 0, 0)
+        direction_layout.setSpacing(8)
+        for axis in "XYZ":
+            value = self._number(-1000000.0, 1000000.0, .1, compact=True)
+            value.setMinimumWidth(105)
+            value.setPrefix(axis + " ")
+            self.direction.append(value)
+            direction_layout.addWidget(value, 1)
+        type_row("Direction", direction_widget, {"spot", "area"})
+        self.spot_inner_angle = self._number(0.0, 89.9999, 1.0)
+        self.spot_outer_angle = self._number(.0001, 89.9999, 1.0)
+        self.spot_inner_angle.setSuffix("°")
+        self.spot_outer_angle.setSuffix("°")
+        self.spot_inner_angle.setToolTip("Half cone angle in degrees")
+        self.spot_outer_angle.setToolTip("Half cone angle in degrees")
+        type_row("Inner angle", self.spot_inner_angle, {"spot"})
+        type_row("Outer angle", self.spot_outer_angle, {"spot"})
+        self.area_width = self._number(.0001, 1000000.0, .1)
+        self.area_height = self._number(.0001, 1000000.0, .1)
+        self.area_roll = self._number(-360000.0, 360000.0, 1.0)
+        self.area_roll.setSuffix("°")
+        self.area_roll.setToolTip("Rotation around direction")
+        self.area_two_sided = SwitchButton(self.light_editor)
+        self.area_two_sided.setOnText("On")
+        self.area_two_sided.setOffText("Off")
+        type_row("Width", self.area_width, {"area"})
+        type_row("Height", self.area_height, {"area"})
+        type_row("Roll", self.area_roll, {"area"})
+        type_row("Two-sided", self.area_two_sided, {"area"})
         editor_layout.addLayout(form)
         editor_layout.addStretch()
         content.addWidget(self.light_editor, 4)
@@ -229,8 +290,18 @@ class PathTraceLightingDialog(QDialog):
         self.light_name.textEdited.connect(self._edit_light)
         self.light_enabled.toggled.connect(self._edit_light)
         self.light_color.colorChanged.connect(self._edit_light)
-        for field in (*self.position, self.light_intensity, self.light_radius):
+        self.area_two_sided.checkedChanged.connect(self._edit_light)
+        for field in (*self.position, *self.direction, self.light_intensity, self.light_radius,
+                      self.spot_inner_angle, self.spot_outer_angle, self.area_width,
+                      self.area_height, self.area_roll):
             field.valueChanged.connect(self._edit_light)
+        self.environment_color.colorChanged.connect(self._emit_preview)
+        self.studio_enabled.toggled.connect(self._emit_preview)
+        self.error_label = BodyLabel("", self)
+        self.error_label.setWordWrap(True)
+        self.error_label.setTextColor(QColor("#c42b1c"), QColor("#ff9999"))
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
         footer = QHBoxLayout()
         footer.setSpacing(8)
         self.restore_button = PushButton("Restore defaults", self)
@@ -280,7 +351,8 @@ class PathTraceLightingDialog(QDialog):
             self.environment_enabled.setChecked(values["environment_enabled"])
             self._toggle_environment()
             self.studio_enabled.setChecked(values["studio_enabled"])
-            self._lights = values["point_lights"]
+            self.preview_enabled.setChecked(values["preview_enabled"])
+            self._lights = values["lights"]
             self._selected = -1
             self.light_list.clear()
             for index in range(len(self._lights)):
@@ -291,6 +363,7 @@ class PathTraceLightingDialog(QDialog):
             self.light_list.setCurrentRow(0)
         else:
             self._select_light(-1)
+        self._emit_preview()
 
     def _append_item(self, index):
         light = self._lights[index]
@@ -318,9 +391,42 @@ class PathTraceLightingDialog(QDialog):
                 self._set_number(field, number)
             self.light_color.setColor(light["color"])
             self._set_number(self.light_intensity, light["intensity"])
-            self._set_number(self.light_radius, light["radius"])
+            kind = light["type"]
+            self.light_type.setCurrentIndex(("point", "spot", "area").index(kind))
+            self._set_number(self.light_radius, light.get("radius", .15))
+            for field, number in zip(self.direction, light.get("direction", [0., 0., -1.])):
+                self._set_number(field, number)
+            self._set_number(self.spot_inner_angle, light.get("inner_angle", 20.))
+            self._set_number(self.spot_outer_angle, light.get("outer_angle", 30.))
+            self._set_number(self.area_width, light.get("width", 1.))
+            self._set_number(self.area_height, light.get("height", 1.))
+            self._set_number(self.area_roll, light.get("roll", 0.))
+            self.area_two_sided.setChecked(light.get("two_sided", False))
+            for title, field, kinds in self._type_rows:
+                title.setVisible(kind in kinds)
+                field.setVisible(kind in kinds)
         finally:
             self._loading = False
+
+    def _change_light_type(self, index):
+        if self._loading or not 0 <= self._selected < len(self._lights):
+            return
+        kind = ("point", "spot", "area")[index]
+        previous = self._lights[self._selected]
+        light = {key: copy.deepcopy(previous[key]) for key in
+                 ("name", "enabled", "position", "color", "intensity")}
+        light["type"] = kind
+        if kind == "point":
+            light["radius"] = .15
+        else:
+            light["direction"] = copy.deepcopy(previous.get("direction", [0., 0., -1.]))
+            if kind == "spot":
+                light.update(inner_angle=20., outer_angle=30.)
+            else:
+                light.update(width=1., height=1., roll=0., two_sided=False)
+        self._lights[self._selected] = light
+        self._select_light(self._selected)
+        self._emit_preview()
 
     def _edit_light(self, *args):
         if self._loading or not 0 <= self._selected < len(self._lights):
@@ -339,6 +445,15 @@ class PathTraceLightingDialog(QDialog):
             light["radius"] = self.light_radius.value()
         elif source in self.position:
             light["position"][self.position.index(source)] = source.value()
+        elif source in self.direction and light["type"] != "point":
+            light["direction"][self.direction.index(source)] = source.value()
+        else:
+            fields = {self.spot_inner_angle: "inner_angle", self.spot_outer_angle: "outer_angle",
+                      self.area_width: "width", self.area_height: "height", self.area_roll: "roll"}
+            if source in fields and fields[source] in light:
+                light[fields[source]] = source.value()
+            elif source is self.area_two_sided and light["type"] == "area":
+                light["two_sided"] = source.isChecked()
         self._loading = True
         try:
             item = self.light_list.item(self._selected)
@@ -347,15 +462,18 @@ class PathTraceLightingDialog(QDialog):
                               else Qt.CheckState.Unchecked)
         finally:
             self._loading = False
+        self._emit_preview()
 
     def _toggle_environment(self, enabled=None):
         enabled = self.environment_enabled.isChecked()
         self.environment_color.setEnabled(enabled)
         self.environment_intensity.setEnabled(enabled)
+        self._emit_preview()
 
     def _edit_environment_intensity(self, value):
         if not self._loading:
             self._environment_intensity = value
+            self._emit_preview()
 
     def _list_enabled_changed(self, item):
         if self._loading:
@@ -369,19 +487,21 @@ class PathTraceLightingDialog(QDialog):
             self._loading = True
             self.light_enabled.setChecked(enabled)
             self._loading = False
+        self._emit_preview()
 
     def addLight(self):
         names = {light.get("name") for light in self._lights}
         number = len(self._lights) + 1
         while f"Light {number}" in names:
             number += 1
-        self._lights.append({"name": f"Light {number}", "position": [2., -2., 3.],
+        self._lights.append({"name": f"Light {number}", "type": "point", "position": [2., -2., 3.],
                              "color": list(DEFAULT_LIGHT_COLOR), "intensity": 10.,
                              "radius": .15, "enabled": True})
         self._loading = True
         self._append_item(len(self._lights) - 1)
         self._loading = False
         self.light_list.setCurrentRow(len(self._lights) - 1)
+        self._emit_preview()
 
     def removeLight(self):
         if not 0 <= self._selected < len(self._lights):
@@ -397,6 +517,7 @@ class PathTraceLightingDialog(QDialog):
         next_index = min(index, len(self._lights) - 1)
         self.light_list.setCurrentRow(next_index)
         self._select_light(next_index)
+        self._emit_preview()
 
     def restoreDefaults(self):
         from .rt_lighting import DEFAULT_LIGHTING
@@ -409,15 +530,47 @@ class PathTraceLightingDialog(QDialog):
             "environment_color": self.environment_color.color(),
             "environment_intensity": self._environment_intensity,
             "studio_enabled": self.studio_enabled.isChecked(),
-            "point_lights": self._lights,
+            "preview_enabled": self.preview_enabled.isChecked(),
+            "lights": self._lights,
         })
 
+    def _emit_preview(self, *args):
+        if self._loading:
+            return False
+        try:
+            lighting = self.lighting()
+        except (TypeError, ValueError):
+            # Turning the overlay off must work even while another field is
+            # temporarily invalid. Keep that draft untouched for correction.
+            if self.sender() is not self.preview_enabled or self.preview_enabled.isChecked():
+                return False
+            lighting = copy.deepcopy(self._last_valid_preview)
+            lighting["preview_enabled"] = False
+        else:
+            self.error_label.hide()
+        self._last_valid_preview = copy.deepcopy(lighting)
+        self.lightingPreviewChanged.emit(lighting)
+        return True
+
     def apply(self):
-        self.lightingApplied.emit(self.lighting())
+        try:
+            lighting = self.lighting()
+        except (TypeError, ValueError) as exc:
+            message = str(exc)
+            if "direction" in message and "nonzero" in message:
+                message = "Direction must be nonzero."
+            elif "inner_angle" in message or "outer_angle" in message:
+                message = "Use 0° ≤ Inner angle ≤ Outer angle < 90°, with Outer angle above 0°."
+            self.error_label.setText(message)
+            self.error_label.show()
+            return False
+        self.error_label.hide()
+        self.lightingApplied.emit(lighting)
+        return True
 
     def _accept(self):
-        self.apply()
-        self.accept()
+        if self.apply():
+            self.accept()
 
 
 class GLSettingWidget(QObject):
@@ -446,7 +599,8 @@ class GLSettingWidget(QObject):
                  msaa_samples_callback=None,
                  render_engine_callback=None,
                  pathtrace_settings_callback=None,
-                 pathtrace_lighting_callback=None):
+                 pathtrace_lighting_callback=None,
+                 pathtrace_lighting_preview_callback=None):
         super().__init__()
         
         self.parent = parent
@@ -454,6 +608,7 @@ class GLSettingWidget(QObject):
         self.render_engine_callback = render_engine_callback
         self.pathtrace_settings_callback = pathtrace_settings_callback
         self.pathtrace_lighting_callback = pathtrace_lighting_callback
+        self.pathtrace_lighting_preview_callback = pathtrace_lighting_preview_callback
         from .rt_lighting import validate_lighting
         self._lighting_config = validate_lighting({})
         self._renderer_status = {"engine": "raster", "requested_engine": "raster"}
@@ -872,8 +1027,16 @@ class GLSettingWidget(QObject):
         self.gl_setting_Menu.hide()
         dialog = PathTraceLightingDialog(self._pathtrace_lighting(), self.parent)
         dialog.lightingApplied.connect(lambda lighting: self.setPathTraceLighting(lighting, notify=True))
-        dialog.exec()
-        dialog.deleteLater()
+        preview_callback = self.pathtrace_lighting_preview_callback
+        if preview_callback:
+            dialog.lightingPreviewChanged.connect(preview_callback)
+            dialog._emit_preview()
+        try:
+            dialog.exec()
+        finally:
+            if preview_callback:
+                preview_callback(None)
+            dialog.deleteLater()
 
     def _pathtrace_settings(self):
         return {

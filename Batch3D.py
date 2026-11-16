@@ -8,6 +8,7 @@ import numpy as np
 import numpy.linalg as linalg
 from enum import Enum
 import copy
+from uuid import uuid4
 from typing import List, Tuple, Union, TextIO
 from types import ModuleType
 import webbrowser
@@ -17,10 +18,12 @@ from PySide6.QtGui import QCloseEvent, QIcon, QFont, QAction, QColor, QSurfaceFo
 import multiprocessing
 import io
 import html
+import reprlib
+from itertools import islice
 from ui.ui_main_ui import Ui_MainWindow
 from ui.ui_remote_ui import Ui_RemoteWidget
 from ui.dragDropWidget import DragDropWidget
-from ui.statusBar import StatusBar
+from ui.downloadProgress import FileDownloadDelegate
 import pickle
 from backend import backendCheckVersion, backendSFTP, normalize_endpoint
 import datetime
@@ -37,6 +40,7 @@ from trimesh.scene.transforms import SceneGraph
 from concurrent.futures import ThreadPoolExecutor
 from tools.getTime import humanTimeDiff
 from tools.objectTree import is_mesh_dict, iter_object_entries, map_object_tree, object_key
+from tools.trimesh_gltf import load_gltf_scene
 from tools.fileFilter import compile_filename_filter
 from ui.objectTreeWidget import ObjectTreeWidget
 from ui.panelControls import PanelSplitter, PanelWidthHandle, FileFilterBar, configure_panel_scrolling
@@ -56,17 +60,17 @@ warnings.filterwarnings("ignore", message="Failed to disconnect*", category=Runt
 import gc
 
 from qfluentwidgets import (setTheme, Theme, setThemeColor, themeColor, qconfig, RoundMenu, widgets, ToggleToolButton, CheckableMenu, MenuIndicatorType,
-                            Slider, BodyLabel, PushButton, FluentIconBase, LineEdit, Flyout, InfoBarIcon, InfoBar, Action, IndeterminateProgressRing, InfoBarPosition)
+                            Slider, BodyLabel, PushButton, FluentIconBase, LineEdit, Flyout, InfoBarIcon, InfoBar, Action, InfoBarPosition)
 from qfluentwidgets import FluentIcon as FIF, isDarkTheme
 
 ########################################################################
 
 DEFAULT_WORKSPACE = os.getcwd()
 TOOL_UI_WIDTH = 390
-PROGBAR_HEIGHT = 50
 CONSOLE_HEIGHT = 250
 
 DEFAULT_SIZE = 3
+CONTENT_INFO_PAGE_SIZE = 8
 
 B3D_VERSION = '1.10.3'
 B3D_VERSION_SUFFIX = ''
@@ -1031,7 +1035,10 @@ class dataParser:
             elif _extName.lower() in ('obj', 'ply', 'stl', 'pcd', 'glb', 'xyz', 'gltf'):
                 baseName = os.path.basename(fullpath)
                 fileName = os.path.splitext(baseName)[0]
-                tobj = trimesh.load(fullpath, process=False)
+                if _extName.lower() in ('glb', 'gltf'):
+                    tobj = load_gltf_scene(fullpath, process=False)
+                else:
+                    tobj = trimesh.load(fullpath, process=False)
                 obj = {}
                 if isinstance(tobj, trimesh.Scene):
                     # for _k, mesh in tobj.geometry.items():
@@ -1149,8 +1156,6 @@ class App(QMainWindow):
 
         self.colormanager = colorManager()
 
-        self.statusbar = StatusBar(self)
-
         self.dragWidget1 = DragDropWidget(self, acceptedExtensions=dataParser.SUPPORT_EXT, message='Drag a file here to reset and load')
         self.dragWidget1.setThemeColor(themeColor())
         self.dragWidget1.setTheme(self.tgtTheme)
@@ -1188,6 +1193,9 @@ class App(QMainWindow):
 
         self.ui.tableWidget.setBorderVisible(True)
         self.ui.tableWidget.setBorderRadius(6)
+
+        self.fileDownloadDelegate = FileDownloadDelegate(self.ui.tableWidget)
+        self.ui.tableWidget.setItemDelegate(self.fileDownloadDelegate)
 
         self.ui.pushButton_openfolder.clicked.connect(self.openFolder)
         self.ui.pushButton_openfolder.setIcon(FIF.FOLDER)
@@ -1250,12 +1258,17 @@ class App(QMainWindow):
         self.backendSFTP.infoSignal.connect(self.popMessage)
 
         self.fileDetailUI = fileDetailInfoUI()
+        self._detailObj = None
+        self._detailPage = 0
+        self._detailDirty = False
         self.ui.label_info.setParent(self.fileDetailUI)
         self.fileDetailUI.verticalLayout.addWidget(self.ui.label_info)
         self.ui.label_info.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.ui.label_info.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.ui.label_info.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         self.ui.label_info.setFont(QFont(['Segoe UI', 'Microsoft YaHei UI', 'Arial'], 10, QFont.Weight.Medium))
+        self.ui.label_info.setOpenLinks(False)
+        self.ui.label_info.anchorClicked.connect(self._openContentInfoPage)
         self.ui.pushButton_opendetail.clicked.connect(self.openDetailUI)
         self.ui.pushButton_opendetail.setIcon(FIF.INFO)
         self.backdropController.bind(
@@ -1331,10 +1344,6 @@ class App(QMainWindow):
         self.ui.openGLWidget.infoSignal.connect(self.popMessage)
         self.ui.openGLWidget.cameraSelectedSignal.connect(self._onCameraSelectedFromWidget)
 
-        # self.progressRing = IndeterminateProgressRing(self, )
-        # self.progressRing.setStrokeWidth(8)
-        # self.progressRing.setFixedSize(60, 60)
-        # self.progressRing.stop()
         if self.checkUpdateOnStartup:
             self.backendCheckVersion = backendCheckVersion()
             self.backendCheckVersionThread = QThread(self, )
@@ -1481,7 +1490,7 @@ class App(QMainWindow):
         width = max(minimum, min(maximum, round(self.width() * self._panelWidthRatio)))
         panel = self.ui.tool
         panel.setFixedWidth(width)
-        panel.setFixedHeight(max(1, self.height() - PROGBAR_HEIGHT))
+        panel.setFixedHeight(max(1, self.height() - 20))
         hidden_x = -width - 20
         panel.move(round(hidden_x + (15 - hidden_x) * self._panelReveal), 10)
         pin_x = round(15 + (width + 15) * self._panelReveal)
@@ -1492,8 +1501,8 @@ class App(QMainWindow):
             self.panelWidthHandle.setEnabled(self._panelReveal == 1.0)
             self.panelWidthHandle.raise_()
         if hasattr(self, 'console'):
-            height = min(self.console.height(), max(1, self.height() - PROGBAR_HEIGHT))
-            self.console.setGeometry(pin_x, self.height() - height - PROGBAR_HEIGHT + 5,
+            height = min(self.console.height(), max(1, self.height() - 30))
+            self.console.setGeometry(pin_x, self.height() - height - 15,
                                      max(1, self.width() - pin_x - 15), height)
 
     def moveToolWidget(self, show=True):
@@ -1697,13 +1706,58 @@ class App(QMainWindow):
             source_path=source_path,
         )
 
-    def formatContentInfo(self, obj):
+    def _setContentInfo(self, obj):
+        # Retain the displayed slice, but don't lay out a hidden QTextDocument.
+        self._detailObj = obj
+        self._detailPage = 0
+        self._detailDirty = True
+        if self.fileDetailUI.isVisible():
+            self._refreshContentInfo()
+
+    def _refreshContentInfo(self):
+        if not self._detailDirty:
+            return
+        self.ui.label_info.setHtml(self.formatContentInfo(self._detailObj, self._detailPage))
+        self._detailDirty = False
+
+    def _openContentInfoPage(self, url):
+        if url.scheme() != 'b3d-detail' or not isinstance(self._detailObj, dict):
+            return
+        try:
+            page = int(url.path())
+        except ValueError:
+            return
+        pages = max(1, (len(self._detailObj) + CONTENT_INFO_PAGE_SIZE - 1) // CONTENT_INFO_PAGE_SIZE)
+        if 0 <= page < pages:
+            self._detailPage = page
+            self._detailDirty = True
+            self._refreshContentInfo()
+            self.ui.label_info.verticalScrollBar().setValue(0)
+
+    def formatContentInfo(self, obj, page=0):
+        class ContentPreview(reprlib.Repr):
+            def repr_instance(self, value, level):
+                if isinstance(value, np.ndarray):
+                    # This also covers arrays nested inside lists and tuples.
+                    text = np.array2string(value, threshold=64, edgeitems=2, max_line_width=100)
+                    if len(text) > self.maxother:
+                        text = text[:self.maxother] + ' ...'
+                    return text
+                return super().repr_instance(value, level)
+
+        preview = ContentPreview()
+        preview.maxlevel = 4
+        preview.maxlist = preview.maxtuple = preview.maxset = 12
+        preview.maxdict = 12
+        preview.maxstring = 2048
+        preview.maxother = 2048
+
         def esc(value):
             return html.escape(str(value), quote=True)
 
-        def repr_text(value, limit=None):
+        def repr_text(value, limit=2048):
             try:
-                text = repr(value)
+                text = preview.repr(value)
             except Exception as exc:
                 text = f'<unrepresentable: {exc}>'
             text = text.replace('\r\n', '\n')
@@ -1788,9 +1842,15 @@ class App(QMainWindow):
                 return ', '.join(parts)
             return repr_text(value, 160)
 
-        def structure_rows(d: dict, depth=0, prefix=''):
+        def structure_rows(d: dict, depth=0, prefix='', budget=None, preserve_roots=False):
+            if budget is None:
+                budget = [256]
             rows = []
             for i, (k, v) in enumerate(d.items(), 1):
+                if (budget[0] <= 0 and not (preserve_roots and depth == 0)) or depth >= 8:
+                    rows.append('<tr><td colspan="6"><span class="muted">Preview limited.</span></td></tr>')
+                    break
+                budget[0] -= 1
                 row_id = f'{prefix}.{i}' if prefix else str(i)
                 indent = '&nbsp;' * (depth * 4)
                 branch = '|- ' if depth else ''
@@ -1807,11 +1867,11 @@ class App(QMainWindow):
                     '</tr>'
                 )
                 if isinstance(v, dict):
-                    rows.extend(structure_rows(v, depth + 1, row_id))
+                    rows.extend(structure_rows(v, depth + 1, row_id, budget, preserve_roots))
             return rows
 
-        def structure_table(d: dict):
-            rows = structure_rows(d)
+        def structure_table(d: dict, preserve_roots=False):
+            rows = structure_rows(d, preserve_roots=preserve_roots)
             if len(rows) == 0:
                 rows = [f'<tr bgcolor="{colors["table_row"]}"><td colspan="6"><span class="muted">empty dict</span></td></tr>']
             return (
@@ -1838,7 +1898,9 @@ class App(QMainWindow):
 
         def geometry_details(value):
             rows = []
-            for name in ('vertices', 'faces', 'vertex_normals', 'face_normals', 'colors'):
+            # Reading computed normal properties here can build mesh caches just
+            # to describe an object. The raw arrays already describe its size.
+            for name in ('vertices', 'faces', 'colors'):
                 if hasattr(value, name):
                     attr = getattr(value, name)
                     rows.append(
@@ -1863,7 +1925,12 @@ class App(QMainWindow):
                 text += '<h3>metadata</h3>' + structure_table(metadata)
             return text
 
+        detail_budget = [64]
+
         def value_details(key, value, depth=0):
+            if detail_budget[0] <= 0 or depth >= 8:
+                return '<p><span class="muted">Preview limited.</span></p>'
+            detail_budget[0] -= 1
             margin = min(depth * 10, 50)
             panel_bg = colors['panel'] if depth == 0 else colors['nested_panel']
 
@@ -1888,6 +1955,8 @@ class App(QMainWindow):
                 else:
                     for kk, vv in value.items():
                         content.append(value_details(kk, vv, depth + 1))
+                        if detail_budget[0] <= 0 or depth + 1 >= 8:
+                            break
                 return section(''.join(content))
 
             if isinstance(value, np.ndarray):
@@ -1922,10 +1991,26 @@ class App(QMainWindow):
             body = ['<h2>FILE CONTENT</h2>']
             if isinstance(obj, dict):
                 body.append(f'<p><span class="muted">{len(obj)} top-level keys</span></p>')
-                body.append(structure_table(obj))
+                pages = max(1, (len(obj) + CONTENT_INFO_PAGE_SIZE - 1) // CONTENT_INFO_PAGE_SIZE)
+                page = min(max(0, page), pages - 1)
+                start = page * CONTENT_INFO_PAGE_SIZE
+                entries = dict(islice(obj.items(), start, start + CONTENT_INFO_PAGE_SIZE))
+                navigation = ''
+                if pages > 1:
+                    links = []
+                    if page > 0:
+                        links.append(f'<a href="b3d-detail:{page - 1}">Previous</a>')
+                    links.append(f'Page {page + 1} / {pages}')
+                    if page + 1 < pages:
+                        links.append(f'<a href="b3d-detail:{page + 1}">Next</a>')
+                    navigation = '<p>' + ' &nbsp; | &nbsp; '.join(links) + '</p>'
+                    body.append(navigation)
+                body.append(structure_table(entries, preserve_roots=True))
                 body.append('<h2>DETAILS</h2>')
-                for k, v in obj.items():
+                for k, v in entries.items():
+                    detail_budget[0] = 64
                     body.append(value_details(k, v))
+                body.append(navigation)
             elif isinstance(obj, trimesh.parent.Geometry3D):
                 body.append(f'<h3>{esc(obj.__class__.__name__)}</h3>')
                 body.append(geometry_details(obj))
@@ -1945,13 +2030,24 @@ class App(QMainWindow):
         except:
             return
         isRemote = self.ui.tableWidget.item(row, 0).isRemote
-        filepath = self.ui.tableWidget.item(row, 0).text()
-
         if isRemote:
-            self.sftpSignal.emit('downloadFile', {'filename':filepath})
+            self._downloadRemoteFile(self.ui.tableWidget.item(row, 0))
 
         else:
             self.loadObj(fullpath)
+
+    def _downloadRemoteFile(self, item, merge=False):
+        # Bind the request before queuing it; selection and row order can change
+        # while the worker is downloading a different file.
+        index = self.ui.tableWidget.indexFromItem(item)
+        if not index.isValid():
+            return
+        download_id = uuid4().hex
+        self.fileDownloadDelegate.registerDownload(download_id, index)
+        self.sftpSignal.emit('downloadFile', {
+            'filename': item.text(), 'remote_path': item.fullpath,
+            'download_id': download_id, 'merge': merge,
+        })
 
     def sftpDownloadCancel(self, ):
         self.sftpDownloadCancelSignal.emit()
@@ -2082,6 +2178,9 @@ class App(QMainWindow):
         self.clearObjPropsTable()
         self.resetSliceFunc()
         self._workspace_obj = {}
+        self._detailObj = None
+        self._detailPage = 0
+        self._detailDirty = False
         self.ui.label_info.setText('')
         self.colormanager.reset()
 
@@ -2442,8 +2541,8 @@ class App(QMainWindow):
             if setWorkspace:
                 self.resetSliceFunc()
                 self.setWorkspaceObj(obj)
-            self.ui.label_info.setHtml(self.formatContentInfo(obj))
             self._loadObjectTree(obj)
+            self._setContentInfo(obj)
         except Exception as exc:
             traceback.print_exc()
             self.popMessage('file load error', str(exc), 'error')
@@ -2501,7 +2600,7 @@ class App(QMainWindow):
             # Replacing/removing a group also removes all of its old descendants.
             self._loadObjectTree(obj, keys=keys)
             obj = {k: v for k, v in obj.items() if v is not None or (keys is not None and k not in keys)}
-            self.ui.label_info.setHtml(self.formatContentInfo(obj))
+            self._setContentInfo(obj)
             if setWorkspace:
                 self.resetSliceFunc()
                 self.setWorkspaceObj(obj)
@@ -2517,10 +2616,8 @@ class App(QMainWindow):
         if self.tableCurrentHoverItem is not None:
             fullpath = self.tableCurrentHoverItem.fullpath
             isRemote = self.tableCurrentHoverItem.isRemote
-            filepath = self.tableCurrentHoverItem.text()
-
             if isRemote:
-                self.sftpSignal.emit('downloadFile', {'filename':filepath, 'merge':True})
+                self._downloadRemoteFile(self.tableCurrentHoverItem, merge=True)
 
             else:
                 self.mergeObj(fullpath)
@@ -2736,14 +2833,15 @@ class App(QMainWindow):
         if self.fileDetailUI.isVisible():
             self.fileDetailUI.close()
         else:
+            self._refreshContentInfo()
             self.fileDetailUI.show()
             self.scheduleBackdropPresentationSync()
 
-    def setDownloadProgress(self, dbytes:int, totalbytes:int, isBytes=True):
-        self.statusbar.setProgress(dbytes, totalbytes, isBytes)
+    def setDownloadProgress(self, dbytes:int, totalbytes:int, isBytes=True, download_id=None):
+        self.fileDownloadDelegate.setProgress(download_id, dbytes, totalbytes)
 
-    def setDownloadProgressHidden(self, hidden:bool):
-        self.statusbar.setHidden(hidden)
+    def setDownloadProgressHidden(self, hidden:bool, download_id=None):
+        self.fileDownloadDelegate.setProgressHidden(download_id, hidden)
 
     def resizeEvent(self, event: QCloseEvent) -> None:
         self._layoutToolPanel()
@@ -2752,8 +2850,6 @@ class App(QMainWindow):
             self.dragWidget1.setGeometry(15, 15, half - 22, self.height() - 30)
             self.dragWidget2.setGeometry(half + 7, 15, half - 22, self.height() - 30)
             self.dragWidget3.setGeometry(15, 15, self.width() - 30, self.height() - 30)
-        if hasattr(self, 'statusbar'):
-            self.statusbar.setGeometry(0, self.height() - self.statusbar.height(), self.width(), self.statusbar.height())
         return super().resizeEvent(event)
 
     def serverConnected(self, ):
@@ -2826,8 +2922,10 @@ class App(QMainWindow):
         )
 
         try:
-            if isinstance(getattr(self, '_workspace_obj', None), dict) and len(self._workspace_obj):
-                self.ui.label_info.setHtml(self.formatContentInfo(self._workspace_obj))
+            if getattr(self, '_detailObj', None) is not None:
+                self._detailDirty = True
+                if self.fileDetailUI.isVisible():
+                    self._refreshContentInfo()
         except:
             pass
 

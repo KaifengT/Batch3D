@@ -179,3 +179,4 @@ ssh-passwords.enc
 
 # Generated optional OptiX device code (rebuild with tools/build_optix.py)
 glw/optix/*.ptx
+tests/

@@ -65,11 +65,11 @@ struct MeshInput {
     std::vector<float3> vertices,normals;std::vector<uint3> indices;
     std::vector<float4> colors;std::vector<float2> uv;
     std::array<float,16> transform{};
-    Material material{};TextureInput base_texture,mr_texture;
+    Material material{};TextureInput base_texture,mr_texture,emission_texture;
 };
 struct DeviceMesh {
     std::string geometry_revision,material_revision,instance_revision;
-    Buffer vertices,indices,normals,colors,uv,base_texture,mr_texture,gas;
+    Buffer vertices,indices,normals,colors,uv,base_texture,mr_texture,emission_texture,gas;
     OptixTraversableHandle handle=0;HitData data{};std::array<float,16> transform{};
 };
 std::string revision(py::dict data,const char* name){return data.contains(name)?py::str(data[name]).cast<std::string>():"";}
@@ -91,6 +91,25 @@ float scalar(py::dict data,const char* key,float fallback,float lo,float hi){
     if(!std::isfinite(value)||value<lo||value>hi)throw std::invalid_argument(std::string(key)+" is outside supported range");return value;
 }
 float3 vector3(py::handle value,const char* name){auto v=floatValues(value,3,name);return {v[0],v[1],v[2]};}
+float lightScalar(py::dict data,const char* key,float fallback,float lo,float hi){
+    if(data.contains(key)&&(PyBool_Check(data[key].ptr())||!PyNumber_Check(data[key].ptr())))
+        throw std::invalid_argument(std::string(key)+" must be a real number");
+    return scalar(data,key,fallback,lo,hi);
+}
+float3 lightVector(py::handle value,const char* name){
+    auto array=py::array::ensure(value);
+    if(!array||array.ndim()!=1||array.shape(0)!=3||
+       (array.dtype().kind()!='f'&&array.dtype().kind()!='i'&&array.dtype().kind()!='u'))
+        throw std::invalid_argument(std::string(name)+" must be a numeric three-vector");
+    return vector3(value,name);
+}
+float3 lightDirection(py::handle value,const char* name){
+    float3 v=lightVector(value,name);
+    double length=std::sqrt(double(v.x)*v.x+double(v.y)*v.y+double(v.z)*v.z);
+    if(length<1.e-12)throw std::invalid_argument(std::string(name)+" must be nonzero");
+    return {float(v.x/length),float(v.y/length),float(v.z/length)};
+}
+double lightDot(float3 a,float3 b){return double(a.x)*b.x+double(a.y)*b.y+double(a.z)*b.z;}
 TextureInput readTexture(py::dict material,const char* name){
     TextureInput texture;if(!material.contains(name)||material[name].is_none())return texture;
     auto array=py::array_t<unsigned char,py::array::c_style|py::array::forcecast>::ensure(material[name]);
@@ -122,7 +141,20 @@ MeshInput readMesh(py::dict data){
     std::string mode=material.contains("alpha_mode")?py::str(material["alpha_mode"]).cast<std::string>():"OPAQUE";
     std::transform(mode.begin(),mode.end(),mode.begin(),[](unsigned char c){return static_cast<char>(std::toupper(c));});
     mesh.material.alpha_mode=mode=="MASK"?1:(mode=="BLEND"?2:0);
-    mesh.base_texture=readTexture(material,"base_color_texture");mesh.mr_texture=readTexture(material,"metallic_roughness_texture");return mesh;
+    mesh.material.emission={0,0,0};
+    if(material.contains("emission_color"))mesh.material.emission=lightVector(material["emission_color"],"emission_color");
+    for(float component:{mesh.material.emission.x,mesh.material.emission.y,mesh.material.emission.z})
+        if(component<0||component>1)throw std::invalid_argument("emission_color must be linear RGB in [0, 1]");
+    float strength=lightScalar(material,"emission_strength",1,0,std::numeric_limits<float>::max());
+    mesh.material.emission.x*=strength;mesh.material.emission.y*=strength;mesh.material.emission.z*=strength;
+    for(float component:{mesh.material.emission.x,mesh.material.emission.y,mesh.material.emission.z})
+        if(!std::isfinite(component))throw std::invalid_argument("emission_color * emission_strength must be finite");
+    if(material.contains("double_sided")){
+        if(!py::isinstance<py::bool_>(material["double_sided"]))throw std::invalid_argument("double_sided must be boolean");
+        mesh.material.double_sided=py::cast<bool>(material["double_sided"]);
+    }
+    mesh.base_texture=readTexture(material,"base_color_texture");mesh.mr_texture=readTexture(material,"metallic_roughness_texture");
+    mesh.emission_texture=readTexture(material,"emission_texture");return mesh;
 }
 LaunchParams readCamera(py::dict camera,py::dict settings,std::vector<Light>& lightData){
     LaunchParams params{};params.width=py::cast<unsigned int>(camera["width"]);params.height=py::cast<unsigned int>(camera["height"]);
@@ -143,22 +175,53 @@ LaunchParams readCamera(py::dict camera,py::dict settings,std::vector<Light>& li
     if(!lights.is_none())for(auto entry:py::cast<py::list>(lights)){
         auto light=py::cast<py::dict>(entry);Light out{};
         std::string type=light.contains("type")?py::str(light["type"]).cast<std::string>():"directional";
-        if(type!="point"&&type!="directional")throw std::invalid_argument("Light type must be point or directional");
-        out.type=type=="point"?1:0;
-        out.color=vector3(light["color"],"light color");
-        float intensity=scalar(light,"intensity",1,0,std::numeric_limits<float>::max());
+        if(type!="point"&&type!="directional"&&type!="spot"&&type!="area")
+            throw std::invalid_argument("Light type must be point, directional, spot, or area");
+        out.type=type=="point"?LIGHT_POINT:(type=="spot"?LIGHT_SPOT:(type=="area"?LIGHT_AREA:LIGHT_DIRECTIONAL));
+        out.color=lightVector(light["color"],"light color");
+        float intensity=lightScalar(light,"intensity",1,0,std::numeric_limits<float>::max());
+        for(float component:{out.color.x,out.color.y,out.color.z})
+            if(component<0)throw std::invalid_argument("Light color must be nonnegative linear RGB");
         out.color.x*=intensity;out.color.y*=intensity;out.color.z*=intensity;
         for(float component:{out.color.x,out.color.y,out.color.z})
-            if(component<0||!std::isfinite(component))throw std::invalid_argument("Light color * intensity must be finite nonnegative linear RGB");
-        if(out.type){out.position=vector3(light["position"],"light position");out.radius=scalar(light,"radius",0,0,std::numeric_limits<float>::max());}
-        else {
-            out.direction=vector3(light["direction"],"light direction");
-            if(std::abs(out.direction.x)+std::abs(out.direction.y)+std::abs(out.direction.z)<1.e-12f)
-                throw std::invalid_argument("Directional light direction must be nonzero");
+            if(!std::isfinite(component))throw std::invalid_argument("Light color * intensity must be finite");
+        constexpr double pi=3.14159265358979323846;
+        double powerFactor=1;
+        if(out.type!=LIGHT_DIRECTIONAL)out.position=lightVector(light["position"],"light position");
+        if(out.type!=LIGHT_POINT)out.direction=lightDirection(light["direction"],"light direction");
+        if(out.type==LIGHT_POINT){
+            out.radius=lightScalar(light,"radius",0,0,std::numeric_limits<float>::max());
+            powerFactor=4*pi;
+        } else if(out.type==LIGHT_SPOT){
+            if(!light.contains("inner_angle")||!light.contains("outer_angle"))
+                throw std::invalid_argument("Spot lights require inner_angle and outer_angle");
+            float inner=lightScalar(light,"inner_angle",0,0,90),outer=lightScalar(light,"outer_angle",0,0,90);
+            if(outer<=0||outer>=90||inner>outer)
+                throw std::invalid_argument("Spot angles must satisfy 0 <= inner_angle <= outer_angle < 90 and outer_angle > 0");
+            double cosInner=std::cos(double(inner)*pi/180),cosOuter=std::cos(double(outer)*pi/180);
+            out.cos_inner=float(cosInner);out.cos_outer=float(cosOuter);
+            // Integral of smoothstep over the cosine transition is half its width.
+            powerFactor=2*pi*((1-cosInner)+.5*(cosInner-cosOuter));
+        } else if(out.type==LIGHT_AREA){
+            out.axis_u=lightDirection(light["axis_u"],"area axis_u");
+            out.axis_v=lightDirection(light["axis_v"],"area axis_v");
+            if(std::abs(lightDot(out.direction,out.axis_u))>1.e-4||std::abs(lightDot(out.direction,out.axis_v))>1.e-4||
+               std::abs(lightDot(out.axis_u,out.axis_v))>1.e-4)
+                throw std::invalid_argument("Area direction, axis_u and axis_v must be mutually perpendicular");
+            out.width=lightScalar(light,"width",0,0,std::numeric_limits<float>::max());
+            out.height=lightScalar(light,"height",0,0,std::numeric_limits<float>::max());
+            double area=double(out.width)*out.height;
+            if(out.width<=0||out.height<=0||area>std::numeric_limits<float>::max()||area<std::numeric_limits<float>::min())
+                throw std::invalid_argument("Area width and height must be positive with a representable area");
+            if(light.contains("two_sided")){
+                if(!py::isinstance<py::bool_>(light["two_sided"]))throw std::invalid_argument("two_sided must be boolean");
+                out.two_sided=py::cast<bool>(light["two_sided"]);
+            }
+            powerFactor=pi*area*(out.two_sided?2:1);
         }
         double luminance=.2126*double(out.color.x)+.7152*double(out.color.y)+.0722*double(out.color.z);
-        // Point flux is 4*pi*intensity. Directional weights are relative, without a finite scene area.
-        out.selection_probability=luminance*(out.type?12.566370614359172:1.0);
+        // Point/spot/area weights are emitted power; directional weights remain relative.
+        out.selection_probability=luminance*powerFactor;
         totalPower+=out.selection_probability;lightData.push_back(out);
     }
     if(lightData.size()>std::numeric_limits<unsigned int>::max())throw std::invalid_argument("Too many lights for the OptiX launch ABI");
@@ -175,7 +238,8 @@ class Renderer {
     OptixModule module_=nullptr;OptixPipeline pipeline_=nullptr;
     OptixProgramGroup raygen_=nullptr,miss_=nullptr,shadowMiss_=nullptr,hit_=nullptr,shadowHit_=nullptr;
     OptixShaderBindingTable sbt_{};
-    Buffer raygenRecord_,missRecords_,hitRecords_,instances_,ias_,launchParams_,lights_;
+    Buffer raygenRecord_,missRecords_,hitRecords_,instances_,ias_,launchParams_,lights_,emitters_,emitterMeshes_;
+    unsigned int emitterCount_=0;
     Buffer color_,albedo_,normal_,denoised_,denoiserState_,denoiserScratch_;
     OptixDenoiser denoiser_=nullptr;unsigned int denoisedSample_=0;bool denoisedValid_=false;
     std::unordered_map<std::string,std::unique_ptr<DeviceMesh>> meshes_;
@@ -231,9 +295,45 @@ class Renderer {
         out.geometry_revision=in.geometry_revision;return elapsed;
     }
     void uploadMaterial(DeviceMesh& out,const MeshInput& in){
-        out.base_texture.upload(in.base_texture.pixels);out.mr_texture.upload(in.mr_texture.pixels);out.data.material=in.material;
+        out.base_texture.upload(in.base_texture.pixels);out.mr_texture.upload(in.mr_texture.pixels);out.emission_texture.upload(in.emission_texture.pixels);out.data.material=in.material;
         out.data.material.base_texture={reinterpret_cast<const uchar4*>(out.base_texture.ptr),in.base_texture.width,in.base_texture.height};
-        out.data.material.mr_texture={reinterpret_cast<const uchar4*>(out.mr_texture.ptr),in.mr_texture.width,in.mr_texture.height};out.material_revision=in.material_revision;
+        out.data.material.mr_texture={reinterpret_cast<const uchar4*>(out.mr_texture.ptr),in.mr_texture.width,in.mr_texture.height};
+        out.data.material.emission_texture={reinterpret_cast<const uchar4*>(out.emission_texture.ptr),in.emission_texture.width,in.emission_texture.height};out.material_revision=in.material_revision;
+    }
+    void buildEmitters(const std::vector<MeshInput>& input){
+        std::vector<EmissiveTriangle> triangles;std::vector<HitData> materials;double power=0;
+        for(const auto& in:input){
+            auto& mesh=*meshes_.at(in.id);mesh.data.emitter_offset=std::numeric_limits<unsigned int>::max();
+            const auto& material=mesh.data.material;
+            double luminance=.2126*double(material.emission.x)+.7152*double(material.emission.y)+.0722*double(material.emission.z);
+            if(luminance<=0)continue;
+            if(triangles.size()+in.indices.size()>=std::numeric_limits<unsigned int>::max())throw std::invalid_argument("Too many emissive triangles");
+            mesh.data.emitter_offset=static_cast<unsigned int>(triangles.size());
+            unsigned int meshIndex=static_cast<unsigned int>(materials.size());materials.push_back(mesh.data);
+            const auto& m=mesh.transform;
+            double determinant=double(m[0])*(double(m[5])*m[10]-double(m[6])*m[9])-double(m[1])*(double(m[4])*m[10]-double(m[6])*m[8])+double(m[2])*(double(m[4])*m[9]-double(m[5])*m[8]);
+            auto world=[&](float3 v){
+                float3 p={m[0]*v.x+m[1]*v.y+m[2]*v.z+m[3],m[4]*v.x+m[5]*v.y+m[6]*v.z+m[7],m[8]*v.x+m[9]*v.y+m[10]*v.z+m[11]};
+                if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z))throw std::invalid_argument("Emissive transform produces nonfinite world vertices");return p;
+            };
+            for(size_t i=0;i<in.indices.size();++i){
+                uint3 ids=in.indices[i];EmissiveTriangle triangle{};triangle.a=world(in.vertices[ids.x]);triangle.b=world(in.vertices[ids.y]);triangle.c=world(in.vertices[ids.z]);
+                double ux=double(triangle.b.x)-triangle.a.x,uy=double(triangle.b.y)-triangle.a.y,uz=double(triangle.b.z)-triangle.a.z;
+                double vx=double(triangle.c.x)-triangle.a.x,vy=double(triangle.c.y)-triangle.a.y,vz=double(triangle.c.z)-triangle.a.z;
+                double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,length=std::sqrt(nx*nx+ny*ny+nz*nz);
+                if(.5*length>std::numeric_limits<float>::max())throw std::invalid_argument("Emissive world triangle area is not representable");
+                triangle.area=float(.5*length);
+                // Inverse-transpose normal orientation, matching closesthit even for mirrored instances.
+                double sign=determinant<0?-1:1;
+                if(length>0)triangle.normal={float(sign*nx/length),float(sign*ny/length),float(sign*nz/length)};
+                triangle.mesh_index=meshIndex;triangle.primitive_index=static_cast<unsigned int>(i);
+                triangle.selection_probability=double(triangle.area)*luminance*(material.double_sided?2:1);
+                power+=triangle.selection_probability;triangles.push_back(triangle);
+            }
+        }
+        if(power>0){double cumulative=0;for(auto& triangle:triangles){triangle.selection_probability/=power;cumulative+=triangle.selection_probability;triangle.selection_cdf=cumulative;}triangles.back().selection_cdf=1;}
+        else {triangles.clear();materials.clear();}
+        emitters_.upload(triangles);emitterMeshes_.upload(materials);emitterCount_=static_cast<unsigned int>(triangles.size());
     }
     void buildInstances(){
         std::vector<OptixInstance> instances;instances.reserve(order_.size());
@@ -281,7 +381,7 @@ class Renderer {
         if(pushed){if(stream_)cuStreamSynchronize(stream_);if(output_)cuGraphicsUnregisterResource(output_);output_=nullptr;
             if(denoiser_)optixDenoiserDestroy(denoiser_);denoiser_=nullptr;
             meshes_.clear();order_.clear();
-            for(Buffer* buffer:{&raygenRecord_,&missRecords_,&hitRecords_,&instances_,&ias_,&launchParams_,&lights_,&color_,&albedo_,&normal_,&denoised_,&denoiserState_,&denoiserScratch_})buffer->clear();
+            for(Buffer* buffer:{&raygenRecord_,&missRecords_,&hitRecords_,&instances_,&ias_,&launchParams_,&lights_,&emitters_,&emitterMeshes_,&color_,&albedo_,&normal_,&denoised_,&denoiserState_,&denoiserScratch_})buffer->clear();
             if(pipeline_)optixPipelineDestroy(pipeline_);pipeline_=nullptr;
             for(OptixProgramGroup group:{raygen_,miss_,shadowMiss_,hit_,shadowHit_})if(group)optixProgramGroupDestroy(group);
             raygen_=miss_=shadowMiss_=hit_=shadowHit_=nullptr;if(module_)optixModuleDestroy(module_);module_=nullptr;
@@ -323,7 +423,8 @@ public:
         }
         for(auto it=meshes_.begin();it!=meshes_.end();)if(ids.find(it->first)==ids.end()){it=meshes_.erase(it);instancesChanged=recordsChanged=changed=true;}else ++it;
         if(order!=order_){order_=std::move(order);instancesChanged=recordsChanged=changed=true;}
-        if(instancesChanged){buildInstances();++instanceBuilds;}if(recordsChanged)updateHitRecords();
+        if(instancesChanged){buildInstances();++instanceBuilds;}
+        if(changed){buildEmitters(input);recordsChanged=true;}if(recordsChanged)updateHitRecords();
         if(changed){samples_=0;denoisedValid_=false;}
         }
         py::dict result;result["geometry_builds"]=geometryBuilds;result["instance_builds"]=instanceBuilds;result["material_uploads"]=materialUploads;
@@ -335,6 +436,7 @@ public:
             py::gil_scoped_release release;std::lock_guard<std::mutex> lock(mutex_);requireOpen();ContextGuard guard(context_);
             const auto generation=cancellation_.load(std::memory_order_relaxed);resize(params.width,params.height);
             lights_.upload(lightData);params.lights=reinterpret_cast<const Light*>(lights_.ptr);
+            params.emitters=reinterpret_cast<const EmissiveTriangle*>(emitters_.ptr);params.emitter_meshes=reinterpret_cast<const HitData*>(emitterMeshes_.ptr);params.emitter_count=emitterCount_;
             if(reset)samples_=0;params.scene=scene_;params.color=reinterpret_cast<float4*>(color_.ptr);params.albedo=reinterpret_cast<float4*>(albedo_.ptr);params.normal=reinterpret_cast<float4*>(normal_.ptr);params.sample=samples_;
             // Short tiles bound cancellation latency and avoid one giant WDDM launch.
             constexpr unsigned int tileRows=32;

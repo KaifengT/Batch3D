@@ -30,6 +30,7 @@ from .GLCamera import GLCamera
 from .GLMenu import GLSettingWidget, GLViewContextMenu, getCameraComboBox
 from .raytracing import PathTraceController, SceneAdapter
 from .rt_lighting import LightingResolver, validate_lighting
+from .rt_light_preview import build_light_preview
 from .rt_gl import PathTracePresenter
 
 # from memory_profiler import profile
@@ -538,6 +539,9 @@ class GLWidget(QOpenGLWidget):
         self._rtScene = SceneAdapter()
         self._rtLighting = validate_lighting({})
         self._rtLightingResolver = LightingResolver()
+        self._rtLightingPreviewDraft = None
+        self._rtLightPreview = None
+        self._rtLightPreviewSignature = None
         self._rtPresenter = PathTracePresenter()
         self._rtTimer = QTimer(self)
         self._rtTimer.setInterval(16)
@@ -570,6 +574,7 @@ class GLWidget(QOpenGLWidget):
             render_engine_callback=self.setRenderEngine,
             pathtrace_settings_callback=self.setPathTraceSettings,
             pathtrace_lighting_callback=self.setPathTraceLighting,
+            pathtrace_lighting_preview_callback=self.setPathTraceLightingPreview,
         )
 
         self.glSettingButton = self.glSettings.get_button()
@@ -642,10 +647,10 @@ class GLWidget(QOpenGLWidget):
         self.update()
 
     def setPathTraceLighting(self, lighting=None, **kwargs):
-        """Set environment and world-space point lights for path tracing.
+        """Set environment and world-space point, spot, and rectangular lights.
 
-        Colors are sRGB in [0, 1]; positions/radii use scene units. Point-light
-        intensity follows inverse-square distance falloff. Sampling is reset
+        Colors are sRGB in [0, 1]; positions/sizes use scene units. Point/spot
+        intensity follows inverse-square falloff; area intensity is radiance. Sampling is reset
         by the resolved lighting signature on the next paint.
         """
         values = {} if lighting is None else dict(lighting)
@@ -658,6 +663,59 @@ class GLWidget(QOpenGLWidget):
     def getPathTraceLighting(self) -> dict:
         """Return an independent copy of the path tracing lighting settings."""
         return validate_lighting({}, self._rtLighting)
+
+    def setPathTraceLightingPreview(self, lighting=None):
+        """Preview a dialog draft without changing illumination or accumulation."""
+        self._rtLightingPreviewDraft = None if lighting is None else validate_lighting(lighting)
+        self.update()
+
+    def _clearLightPreview(self):
+        if self._rtLightPreview is not None:
+            self._rtLightPreview.cleanup()
+        self._rtLightPreview = None
+        self._rtLightPreviewSignature = None
+
+    def _renderLightPreview(self, view, projection):
+        if self._rtClosing:
+            return
+        config = self._rtLightingPreviewDraft if self._rtLightingPreviewDraft is not None else self._rtLighting
+        if (not config['preview_enabled'] or
+                self._pathTrace.status()['requested_engine'] != 'pathtrace'):
+            self._clearLightPreview()
+            return
+        scene = self._rtScene.snapshot(self._objectList)
+        resolved = self._rtLightingResolver.resolve(config, scene)
+        signature = (repr(resolved['lights']), resolved['bounds']['radius'])
+        if signature != self._rtLightPreviewSignature:
+            self._clearLightPreview()
+            vertices, colors = build_light_preview(resolved['lights'], resolved['bounds']['radius'])
+            if len(vertices):
+                self._rtLightPreview = Lines(vertices, color=colors, size=1.5)
+                self._rtLightPreview.load()
+            self._rtLightPreviewSignature = signature
+        if self._rtLightPreview is None:
+            return
+
+        # Helpers are an overlay, never scene meshes: they do not cast shadows,
+        # participate in picking, change bounds, or reset path-tracing samples.
+        depth_test = bool(glIsEnabled(GL_DEPTH_TEST))
+        depth_write = bool(glGetBooleanv(GL_DEPTH_WRITEMASK))
+        blending = bool(glIsEnabled(GL_BLEND))
+        try:
+            glDisable(GL_DEPTH_TEST)
+            glDepthMask(GL_FALSE)
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            glUseProgram(self.SSAOLightLineProg)
+            glUniform1i(self.SSAOLightLineProgLocMap['u_farPlane'], 0)
+            glUniform1i(self.SSAOLightLineProgLocMap['u_enableAO'], 0)
+            self._setLightProgMVPMatrix(self.SSAOLightLineProgLocMap, np.eye(4), view, projection)
+            self._rtLightPreview.render(locMap=self.SSAOLightLineProgLocMap)
+        finally:
+            glDepthMask(depth_write)
+            (glEnable if depth_test else glDisable)(GL_DEPTH_TEST)
+            (glEnable if blending else glDisable)(GL_BLEND)
+            glUseProgram(0)
 
     def getRenderEngineStatus(self) -> dict:
         """Report the requested/effective renderer, sampling progress and errors."""
@@ -754,6 +812,7 @@ class GLWidget(QOpenGLWidget):
         try:
             self.makeCurrent()
             try:
+                self._clearLightPreview()
                 self._pathTrace.close()
             finally:
                 self._rtPresenter.close()
@@ -2314,6 +2373,8 @@ class GLWidget(QOpenGLWidget):
         # self._copyBuffer2Screen(self.SSAOBlurFBO)
 
 
+
+        self._renderLightPreview(camtrans, projMatrix.T)
 
         glUseProgram(self.textProg)
         self._renderLabels(self.textProgLocMap, viewMatrix=camtrans, projMatrix=projMatrix.T)

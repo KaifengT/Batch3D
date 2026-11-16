@@ -9,7 +9,9 @@ struct Material {
     float4 base_color;
     float metallic, roughness, transmission, ior, cutoff;
     int alpha_mode; // 0 opaque, 1 mask, 2 coverage/blend
-    Texture base_texture, mr_texture;
+    float3 emission; // emission_color * emission_strength, linear radiance
+    int double_sided; // emission only; closed dielectric interfaces remain traceable
+    Texture base_texture, mr_texture, emission_texture;
 };
 struct HitData {
     const float3* vertices;
@@ -18,13 +20,22 @@ struct HitData {
     const float4* colors;
     const float2* uv;
     Material material;
+    unsigned int emitter_offset; // first primitive in the emitter table, or UINT_MAX
+};
+struct EmissiveTriangle {
+    float3 a, b, c, normal; // world-space geometry; normal follows the instance orientation
+    float area;
+    unsigned int mesh_index, primitive_index;
+    double selection_cdf, selection_probability;
 };
 // color includes intensity. Point irradiance is color / distance^2 in scene-length units.
-// A nonzero radius is a two-sided spherical emitter with L = intensity / (pi * radius^2).
+// A nonzero point radius is a two-sided sphere with L = intensity / (pi * radius^2).
+// Spot color is peak radiant intensity; rectangle color is emitted radiance.
+enum LightType { LIGHT_DIRECTIONAL=0, LIGHT_POINT=1, LIGHT_SPOT=2, LIGHT_AREA=3 };
 struct Light {
-    float3 direction, position, color;
-    float radius;
-    int type; // 0 directional, 1 point / spherical area source
+    float3 direction, position, color, axis_u, axis_v;
+    float radius, width, height, cos_inner, cos_outer;
+    int type, two_sided;
     double selection_cdf, selection_probability;
 };
 struct LaunchParams {
@@ -38,5 +49,8 @@ struct LaunchParams {
     int orthographic, flat_shading;
     const Light* lights;
     unsigned int light_count;
+    const EmissiveTriangle* emitters;
+    const HitData* emitter_meshes;
+    unsigned int emitter_count;
     float3 environment;
 };

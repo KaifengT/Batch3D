@@ -7,6 +7,26 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 from qfluentwidgets import isDarkTheme, themeColor
 
 
+def paintProgressRing(painter, bounds, progress, opacity=1.0, *, busy=False,
+                      phase=0.0, line_width=2.5):
+    """Paint the shared theme-aware ring without changing the caller's painter."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setOpacity(painter.opacity() * max(0.0, min(1.0, opacity)))
+    dark = isDarkTheme()
+    track = QColor("white" if dark else "black")
+    track.setAlpha(36 if dark else 24)
+    painter.setPen(QPen(track, line_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(bounds)
+    if busy or progress > 0:
+        painter.setPen(QPen(themeColor(), line_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        start = round((90 - phase * 360) * 16) if busy else 90 * 16
+        span = -100 * 16 if busy else -round(max(0.0, min(1.0, progress)) * 360 * 16)
+        painter.drawArc(bounds, start, span)
+    painter.restore()
+
+
 class RenderProgressRing(QWidget):
     """Show sample progress while the requested path tracer is working.
 
@@ -81,14 +101,5 @@ class RenderProgressRing(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setOpacity(self._fadeOpacity)
         bounds = QRectF(self.rect()).adjusted(3, 3, -3, -3)
-        track = QColor("white" if isDarkTheme() else "black")
-        track.setAlpha(36 if isDarkTheme() else 24)
-        painter.setPen(QPen(track, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(bounds)
-        if self._progress > 0:
-            painter.setPen(QPen(themeColor(), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawArc(bounds, 90 * 16, -round(self._progress * 360 * 16))
+        paintProgressRing(painter, bounds, self._progress, self._fadeOpacity)

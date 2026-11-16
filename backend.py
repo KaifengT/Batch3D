@@ -1,4 +1,5 @@
 import pickle
+import posixpath
 import time, sys
 import numpy as np
 from PySide6.QtCore import QSize, Qt, QThread, QTime, Signal, Slot, QObject
@@ -56,6 +57,48 @@ class backendCheckVersion(QObject):
     def run(self, version):
         rt = checkReleaseonGithub("KaifengT", "Batch3D", version)
         self.infoSignal.emit(rt)
+
+class _DownloadProgress:
+    """Accumulate one request's bytes across its model and related resources."""
+    def __init__(self, worker, paths, download_id):
+        self.worker = worker
+        self.download_id = download_id
+        self.sizes = {}
+        self.transferred = dict.fromkeys(paths, 0)
+        self.completed = set()
+        for path in paths:
+            worker._checkDownloadCancel()
+            try:
+                size = worker.sftp.stat(path).st_size
+                self.sizes[path] = max(0, int(size)) if size is not None else None
+            except (OSError, AttributeError, TypeError, ValueError):
+                # Metadata is optional; the transfer itself reports failures.
+                self.sizes[path] = None
+        self._emit(force=True)
+
+    def _emit(self, force=False):
+        downloaded = sum(self.transferred.values())
+        total = (sum(self.sizes.values())
+                 if all(size is not None for size in self.sizes.values()) else 0)
+        self.worker._downloadProgress(downloaded, max(total, downloaded) if total else 0,
+                                      self.download_id, force=force)
+
+    def callback(self, path):
+        def progress(downloaded, total):
+            self.worker._checkDownloadCancel()
+            downloaded, total = max(0, int(downloaded)), max(0, int(total))
+            self.transferred[path] = max(self.transferred[path], downloaded)
+            self.sizes[path] = total if total >= downloaded else None
+            self._emit()
+        return progress
+
+    def complete(self, path, size):
+        self.worker._checkDownloadCancel()
+        self.transferred[path] = max(self.transferred[path], max(0, int(size)))
+        self.sizes[path] = self.transferred[path]
+        self.completed.add(path)
+        self._emit(force=len(self.completed) == len(self.transferred))
+
 
 class backendSFTP(QObject):
     executeSignal = Signal(str, dict)
@@ -273,11 +316,8 @@ class backendSFTP(QObject):
             traceback.print_exc()
             exc_type, exc_value, exc_traceback = sys.exc_info()
             self.infoSignal.emit('Remote Error', str(exc_value), 'error')
-        # self.quitFlag = False
         finally:
-            self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })
-        
-        self.finished.emit()
+            self.finished.emit()
 
     def _checkDownloadCancel(self):
         if self._stopEvent.is_set():
@@ -286,12 +326,14 @@ class backendSFTP(QObject):
             self._downloadCancelEvent.clear()
             raise InterruptedError('Download cancelled.')
 
-    def _downloadProgress(self, a, b):
+    def _downloadProgress(self, a, b, download_id=None, *, force=False):
         self._checkDownloadCancel()
+        a, b = max(0, int(a)), max(0, int(b))
         now = time.monotonic()
-        if a == b or now - self._lastProgressTime >= 0.05:
+        if force or (b > 0 and a == b) or now - self._lastProgressTime >= 0.05:
             self._lastProgressTime = now
-            self.executeSignal.emit('setDownloadProgress', {'dbytes': a, 'totalbytes': b})
+            self.executeSignal.emit('setDownloadProgress',
+                                    {'download_id': download_id, 'dbytes': a, 'totalbytes': b})
 
     @Slot()
     def cancelDownload(self):
@@ -316,111 +358,101 @@ class backendSFTP(QObject):
         return '/'.join(args)
         
     def _findAssetFile(self, *filefullpathList):
-        
-        assetFilePath = []
-        # assetFilePathRelative = []
-        
+        assets = []
+        seen = set()
+
+        def add(path):
+            path = posixpath.normpath(path)
+            if path not in seen:
+                seen.add(path)
+                assets.append(path)
+            return path
+
         for filefullpath in filefullpathList:
-            if not self._exist(filefullpath):
+            self._checkDownloadCancel()
+            filefullpath = add(filefullpath)
+            if posixpath.splitext(filefullpath)[1].lower() != '.obj':
                 continue
-            #
-        
-            print('finding Asset file for', filefullpath)
-            assetFilePath.append(filefullpath)
-            dirName = os.path.dirname(filefullpath)
-            baseName = os.path.basename(filefullpath)
-            extName, fileName = self._getExtname(baseName)
-            
-            if extName in ['obj']:
-                mtlFileFullPath = self._joinPathLinuxStyle(dirName, fileName+'.mtl')
-                if self._exist(mtlFileFullPath):
-                    assetFilePath.append(mtlFileFullPath)
-                    
-                    sftpfile = self.sftp.open(mtlFileFullPath)
-                    for line in sftpfile:
-                        if line.startswith('map_Kd'):
-                            texturePath = line.split()[1]
-                            if texturePath.startswith('./'):
-                                texturePath = self._joinPathLinuxStyle(dirName, texturePath[2:])
-                            else:
-                                texturePath = self._joinPathLinuxStyle(dirName, texturePath)
-                                
-                            assetFilePath.append(texturePath)
-                            
-                            
-        return assetFilePath
-            
-            
+            # Preserve the existing same-name MTL discovery strategy. Reading
+            # the complete OBJ here would transfer large models twice.
+            library = posixpath.splitext(filefullpath)[0] + '.mtl'
+            if not self._exist(library):
+                continue
+            add(library)
+            with self.sftp.open(library, 'r') as source:
+                for line in source:
+                    self._checkDownloadCancel()
+                    if isinstance(line, bytes):
+                        line = line.decode('utf-8-sig', errors='replace')
+                    fields = line.split()
+                    if len(fields) >= 2 and fields[0] == 'map_Kd':
+                        texture = fields[1].replace('\\', '/')
+                        add(posixpath.join(posixpath.dirname(library), texture))
+        return assets
+
     def _deleteCache(self):
         delete_all_files_in_folder(self.localCacheDir)
             
-    def _downLoadtoLoacl(self, remoteName, relativePath):
-        tgtPath  = os.path.join(self.localCacheDir, relativePath)
-        if not os.path.exists(os.path.dirname(tgtPath)):
-            os.makedirs(os.path.dirname(tgtPath))
-        
-        
-        baseName = os.path.basename(remoteName)
-        try:
-            print('downloading', remoteName, '->', tgtPath)
-            self.sftp.get(remoteName, tgtPath, callback=self._downloadProgress, max_concurrent_prefetch_requests=64)
-        except:
-            traceback.print_exc()
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            self.infoSignal.emit('Remote Error', str(exc_value) + '\n' + remoteName + '->' + tgtPath, 'error')
-
-
-
-    def downloadFile(self, filename, **kwargs):
+    def _downLoadtoLoacl(self, remoteName, relativePath, callback=None):
         self._checkDownloadCancel()
+        cacheRoot = os.path.realpath(self.localCacheDir)
+        tgtPath = os.path.realpath(os.path.join(cacheRoot, *relativePath.split('/')))
+        try:
+            inside_cache = os.path.normcase(os.path.commonpath([cacheRoot, tgtPath])) == os.path.normcase(cacheRoot)
+        except ValueError:
+            inside_cache = False
+        if not inside_cache:
+            raise ValueError('Remote resource path escapes the local cache.')
+        os.makedirs(os.path.dirname(tgtPath), exist_ok=True)
+        print('downloading', remoteName, '->', tgtPath)
+        self.sftp.get(remoteName, tgtPath,
+                      callback=callback if callback is not None else self._downloadProgress,
+                      max_concurrent_prefetch_requests=64)
+        self._checkDownloadCancel()
+        return tgtPath
+
+    def downloadFile(self, filename, download_id=None, remote_path=None, **kwargs):
         self._lastProgressTime = 0.0
-        self.executeSignal.emit('setDownloadProgressHidden', {'hidden':False, })
-        # print('download file', filename)
-        # tempfile_path = './temp/temp.pkl'
-        # if not os.path.exists('./temp'):
-        #     os.mkdir('./temp')
-        # if os.path.exists(tempfile_path):
-        #     print('rm file start',)
-        #     os.remove(tempfile_path)
-        #     print('rm file done',)
-        # trimesh.load()
-        
-        remoteName = self.currentDir + '/' + filename
-        extName, _ = self._getExtname(filename)
+        try:
+            self._checkDownloadCancel()
+            self.executeSignal.emit('setDownloadProgressHidden',
+                                    {'download_id': download_id, 'hidden': False})
+            self._downloadProgress(0, 0, download_id, force=True)
+            # Resolve once, before remote I/O; subsequent navigation cannot retarget
+            # this request or any relative OBJ/MTL resource.
+            remoteName = posixpath.normpath(posixpath.join(
+                self.currentDir, remote_path if remote_path is not None else filename))
+            extName = posixpath.splitext(remoteName)[1][1:]
+            func = 'mergeObj' if kwargs.get('merge', False) else 'loadObj'
 
-        mergeObj = kwargs.get('merge', False)
-        func = 'loadObj' if not mergeObj else 'mergeObj'
+            if extName.lower() in ('pkl', 'cug', 'npy', 'npz'):
+                progress = _DownloadProgress(self, [remoteName], download_id)
+                tmpfile = io.BytesIO()
+                self.sftp.getfo(remoteName, tmpfile, callback=progress.callback(remoteName),
+                                max_concurrent_prefetch_requests=64)
+                progress.complete(remoteName, tmpfile.tell())
+                tmpfile.seek(0)
+                return func, {'data': tmpfile, 'extName': extName, 'path': remoteName}
 
-        if extName.lower() in ['pkl', 'cug', 'npy', 'npz']:
-            # direct cache to memory
-            # print(remoteName, '->', 'memory')
-            tmpfile = io.BytesIO()
-            self.sftp.getfo(remoteName, tmpfile, callback=self._downloadProgress, max_concurrent_prefetch_requests=64)
-            tmpfile.seek(0)
+            if extName.lower() == 'obj':
+                assets = self._findAssetFile(remoteName)
+                # Keep ../ references inside the cache by preserving the resource
+                # tree below its common remote parent, independent of currentDir.
+                parent = posixpath.commonpath([posixpath.dirname(path) for path in assets])
+                relative = {path: posixpath.relpath(path, parent) for path in assets}
+            elif extName.lower() in ('ply', 'txt', 'stl', 'pcd', 'glb', 'xyz'):
+                assets = [remoteName]
+                relative = {remoteName: posixpath.basename(remoteName)}
+            else:
+                raise ValueError('Unsupported remote file type: ' + extName)
 
-            self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })
-                        
-            return func, {'data':tmpfile, 'extName':extName, 'path':remoteName}
-
-        elif extName.lower() in ['obj']:
+            progress = _DownloadProgress(self, assets, download_id)
             self._deleteCache()
-            assetFileList = self._findAssetFile(remoteName)
-            
-            assetFileListRelative = [remove_left(f, self.currentDir+'/') for f in assetFileList]
-            # print('find asset file', assetFileList)
-            # print(assetFileListRelative)
-            for file, rela in zip(assetFileList, assetFileListRelative):
-                self._downLoadtoLoacl(file, rela)
-                
-            self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })
-                        
-            return func, {'data':os.path.join(self.localCacheDir, assetFileListRelative[0]), 'extName':extName, 'path':remoteName}
-
-
-        elif extName.lower() in ['ply', 'txt', 'stl', 'pcd', 'glb', 'xyz']:
-            self._deleteCache()
-            self._downLoadtoLoacl(remoteName, filename)
-
-            self.executeSignal.emit('setDownloadProgressHidden', {'hidden':True, })
-            return func, {'data':os.path.join(self.localCacheDir, filename), 'extName':extName, 'path':remoteName}
-
+            for path in assets:
+                target = self._downLoadtoLoacl(path, relative[path], progress.callback(path))
+                progress.complete(path, os.path.getsize(target))
+            target = os.path.join(self.localCacheDir, *relative[remoteName].split('/'))
+            return func, {'data': target, 'extName': extName, 'path': remoteName}
+        finally:
+            self.executeSignal.emit('setDownloadProgressHidden',
+                                    {'download_id': download_id, 'hidden': True})

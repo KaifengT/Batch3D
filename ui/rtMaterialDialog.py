@@ -35,7 +35,7 @@ class RayTracingMaterialDialog(QDialog):
             "QDialog#rayTracingMaterialDialog { background: #202020; }")
         style.apply(self)
         self.setMinimumWidth(400)
-        self.resize(440, 390)
+        self.resize(460, 500)
         if overrides is _FROM_MESH:
             overrides = obj.getProp("rt_material", None)
         self._overrides = validate_material(overrides) or {}
@@ -50,10 +50,10 @@ class RayTracingMaterialDialog(QDialog):
                 return None if key == "rt_material" else obj.getProp(key, default)
 
         self._inherited = material_for_mesh(InheritedMaterial())
-        linear = self._inherited["base_color"][:3]
-        self._inherited_color = [float(12.92 * c if c <= .0031308
-                                       else 1.055 * c ** (1.0 / 2.4) - .055)
-                                 for c in linear]
+        self._inherited_color = self._srgb_color(self._inherited["base_color"][:3])
+        self._inherited_emission_color = self._srgb_color(
+            self._inherited.get("emission_color", [0., 0., 0.]))
+        self._inherited.setdefault("emission_strength", 1.0)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(16)
@@ -76,17 +76,18 @@ class RayTracingMaterialDialog(QDialog):
         self.color_button.setEnabled(self.color_enabled.isChecked())
         self.color_enabled.toggled.connect(self.color_button.setEnabled)
         form.addRow(self.color_enabled, self.color_button)
-        for key, label, low, high in self.FIELDS:
+
+        def number_row(key, label, low, high):
             enabled = CheckBox(label, card)
             enabled.setToolTip("Override source material")
             enabled.setChecked(key in self._overrides)
             value = DoubleSpinBox(card)
-            value.setRange(low, high)
             value.setDecimals(4)
-            value.setSingleStep(.05)
+            value.setSingleStep(.25 if key == "emission_strength" else .05)
             value.setKeyboardTracking(False)
             source_value = float(self._inherited[key])
             number = self._overrides.get(key, source_value)
+            value.setRange(low, max(high, source_value, float(number)))
             self._draft_values[key] = number
             value.setValue(number)
             value.setEnabled(enabled.isChecked())
@@ -95,6 +96,18 @@ class RayTracingMaterialDialog(QDialog):
             value.valueChanged.connect(lambda number, field=key: self._draft_values.__setitem__(field, number))
             form.addRow(enabled, value)
             self.fields[key] = (enabled, value)
+
+        for field in self.FIELDS:
+            number_row(*field)
+        self.emission_color_enabled = CheckBox("Emission color", card)
+        self.emission_color_enabled.setToolTip("Override source emission color and texture")
+        self.emission_color_enabled.setChecked("emission_color" in self._overrides)
+        self.emission_color_button = LightingColorButton(
+            self._overrides.get("emission_color", self._inherited_emission_color), card)
+        self.emission_color_button.setEnabled(self.emission_color_enabled.isChecked())
+        self.emission_color_enabled.toggled.connect(self.emission_color_button.setEnabled)
+        form.addRow(self.emission_color_enabled, self.emission_color_button)
+        number_row("emission_strength", "Emission strength", 0.0, 1e9)
         card_layout.addLayout(form)
         layout.addWidget(card)
 
@@ -115,23 +128,32 @@ class RayTracingMaterialDialog(QDialog):
         for button in (self.ok_button, self.cancel_button):
             button.setMinimumWidth(88)
             footer.addWidget(button)
-        for button in (self.color_button, self.glass_button, self.clear_button,
+        for button in (self.color_button, self.emission_color_button,
+                       self.glass_button, self.clear_button,
                        self.ok_button, self.cancel_button):
             button.setAutoDefault(False)
         self.ok_button.setDefault(True)
         layout.addLayout(footer)
 
+    @staticmethod
+    def _srgb_color(linear):
+        return [float(12.92 * c if c <= .0031308
+                      else 1.055 * c ** (1.0 / 2.4) - .055) for c in linear]
+
     def _glass_preset(self):
-        # Keep an optional tint while replacing only the glass BSDF fields.
-        for key, (enabled, value) in self.fields.items():
+        # Keep optional tint/emission while replacing only the glass BSDF fields.
+        for key, number in GLASS_MATERIAL.items():
+            enabled, value = self.fields[key]
             enabled.setChecked(True)
-            value.setValue(GLASS_MATERIAL[key])
-            self._draft_values[key] = GLASS_MATERIAL[key]
+            value.setValue(number)
+            self._draft_values[key] = number
 
     def _clear_overrides(self):
         # Clearing is part of the draft, so Cancel can still discard it.
         self.color_enabled.setChecked(False)
         self.color_button.setColor(self._inherited_color)
+        self.emission_color_enabled.setChecked(False)
+        self.emission_color_button.setColor(self._inherited_emission_color)
         for key, (enabled, value) in self.fields.items():
             enabled.setChecked(False)
             value.setValue(self._inherited[key])
@@ -142,6 +164,8 @@ class RayTracingMaterialDialog(QDialog):
                   for key, (enabled, _) in self.fields.items() if enabled.isChecked()}
         if self.color_enabled.isChecked():
             values["base_color"] = self.color_button.color()
+        if self.emission_color_enabled.isChecked():
+            values["emission_color"] = self.emission_color_button.color()
         return validate_material(values) or None
 
 

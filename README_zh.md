@@ -1,6 +1,6 @@
 [English](README.md)
 
-![image](assets\ui.png)
+![image](assets/ui.png)
 
 # Batch3D
 

@@ -1,0 +1,113 @@
+From: Osserein UI maintainers
+Subject: [PATCH 2/2] gpui-pre: paint rounded quads with the squircle path
+
+Purpose: route solid, rounded, non-pill quads through the superellipse builder
+instead of the circular arc, so corners follow the same curve as the straight
+edges. Pills and circles (radius >= half the short side) fall back to the original
+quad path so switch tracks, progress caps and avatars keep round end caps.
+
+Apply from the crate root:
+  git apply -p1 0002-paint-continuous-quad.patch
+
+diff --git a/src/window.rs b/src/window.rs
+index 4e2e1a7..20cda25 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -28,6 +28,7 @@ use crate::{
+ };
+ 
+ use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
++use crate::squircle::{squircle_path, squircle_ring_path};
+ use crate::interactive::TouchEvent;
+ use anyhow::{Context as _, Result, anyhow};
+ use collections::{FxHashMap, FxHashSet};
+@@ -4934,6 +4935,32 @@ impl Window {
+     pub fn paint_quad(&mut self, quad: PaintQuad) {
+         self.invalidator.debug_assert_paint();
+ 
++        let radii = quad.corner_radii;
++        let is_rounded = radii.top_left.0 > 0.0
++            || radii.top_right.0 > 0.0
++            || radii.bottom_right.0 > 0.0
++            || radii.bottom_left.0 > 0.0;
++        // Pills and circles stay true stadiums/circles: a continuous corner with
++        // r == half the short side flattens the cap into a rounded box, which is
++        // not what a capsule (switch track, progress bar, avatar) should look
++        // like. Only rectangles with slack in them take the superellipse.
++        let short_side = quad
++            .bounds
++            .size
++            .width
++            .0
++            .min(quad.bounds.size.height.0)
++            * 0.5;
++        let is_pill = short_side > 0.0
++            && radii.top_left.0 >= short_side
++            && radii.top_right.0 >= short_side
++            && radii.bottom_right.0 >= short_side
++            && radii.bottom_left.0 >= short_side;
++        if is_rounded && !is_pill && matches!(quad.border_style, BorderStyle::Solid) {
++            self.paint_continuous_quad(quad);
++            return;
++        }
++
+         let opacity = self.element_opacity();
+         let snapped_bounds = self.snap_bounds(quad.bounds);
+         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+@@ -4999,6 +5026,56 @@ impl Window {
+         }
+     }
+ 
++    /// Paints a rounded quad whose corners follow a superellipse instead of a
++    /// circular arc, so the straight edge flows into the corner continuously.
++    fn paint_continuous_quad(&mut self, quad: PaintQuad) {
++        let scale_factor = self.scale_factor();
++        let snap = |value: f32| (value * scale_factor).round() / scale_factor;
++
++        let left = snap(quad.bounds.origin.x.0);
++        let top = snap(quad.bounds.origin.y.0);
++        let right = snap(quad.bounds.right().0);
++        let bottom = snap(quad.bounds.bottom().0);
++        if right <= left || bottom <= top {
++            return;
++        }
++        let bounds = Bounds {
++            origin: point(px(left), px(top)),
++            size: Size {
++                width: px(right - left),
++                height: px(bottom - top),
++            },
++        };
++
++        // Snap border widths to device pixels as well, otherwise a 1px hairline
++        // lands between pixels and picks up antialiasing fuzz along its edges.
++        let snap_width = |width: Pixels| {
++            if width.0 <= 0.0 {
++                Pixels::ZERO
++            } else {
++                px(((width.0 * scale_factor).round() / scale_factor).max(1.0 / scale_factor))
++            }
++        };
++        let widths = Edges {
++            top: snap_width(quad.border_widths.top),
++            right: snap_width(quad.border_widths.right),
++            bottom: snap_width(quad.border_widths.bottom),
++            left: snap_width(quad.border_widths.left),
++        };
++
++        if !quad.background.is_transparent() {
++            if let Some(path) = squircle_path(bounds, quad.corner_radii) {
++                self.paint_path(path, quad.background);
++            }
++        }
++
++        if quad.border_color.a > 0.0 && widths.any(|width| !width.is_zero()) {
++            if let Some(ring) = squircle_ring_path(bounds, quad.corner_radii, widths) {
++                self.paint_path(ring, quad.border_color);
++            }
++        }
++    }
++
+     /// Paint the given `Path` into the scene for the next frame at the current z-index.
+     ///
+     /// This method should only be called as part of the paint phase of element drawing.

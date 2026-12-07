@@ -1,4 +1,4 @@
 interface:
   display_name: "Batch3D"
   short_description: "Create Batch3D files and scripts"
-  default_prompt: "Use $batch3d for explicit Batch3D/b3d preview requests, saved visualization files, or executable b3d API scripts."
+  default_prompt: "Use $batch3d to create a scene file or an interactive Python script for the Batch3D desktop viewer."

@@ -43,29 +43,35 @@ endif()
 message(STATUS "Using CUDA compiler: ${CUDAToolkit_NVCC_EXECUTABLE}")
 add_library(batch3d_cuda_driver UNKNOWN IMPORTED)
 set_target_properties(batch3d_cuda_driver PROPERTIES IMPORTED_LOCATION "${CUDA_ROOT}/lib/x64/cuda.lib")
-find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
-if(NOT Python_VERSION_MAJOR EQUAL 3 OR NOT Python_VERSION_MINOR EQUAL 10)
-    message(FATAL_ERROR "Build with the Python 3.10 x64 interpreter used by Batch3D")
-endif()
-set(PYBIND11_FINDPYTHON ON)
-find_package(pybind11 2.13.6 EXACT CONFIG REQUIRED)
-pybind11_add_module(_optix MODULE renderer.cpp)
-target_include_directories(_optix PRIVATE "${OPTIX_ROOT}/include" "${CUDAToolkit_INCLUDE_DIRS}")
-target_link_libraries(_optix PRIVATE batch3d_cuda_driver)
-target_compile_definitions(_optix PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_library(batch3d_optix SHARED desktop_api.cpp)
+target_include_directories(batch3d_optix PRIVATE "${OPTIX_ROOT}/include" "${CUDAToolkit_INCLUDE_DIRS}")
+target_link_libraries(batch3d_optix PRIVATE batch3d_cuda_driver)
+target_compile_definitions(batch3d_optix PRIVATE B3D_OPTIX_EXPORT NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
-    target_compile_options(_optix PRIVATE /W4 /EHsc /utf-8)
+    target_compile_options(batch3d_optix PRIVATE /W4 /EHsc /utf-8)
 endif()
-set(PTX_FILE "${CMAKE_CURRENT_BINARY_DIR}/pathtracer.ptx")
+# The existing Release packaging tools consume build/pathtracer.ptx. Keep debug
+# profiles separate so switching configurations cannot publish a line-mapped PTX.
+set(PTX_DEBUG "$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>")
+set(PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}$<${PTX_DEBUG}:/$<CONFIG>>")
+set(PTX_FILE "${PTX_DIR}/pathtracer.ptx")
 get_filename_component(HOST_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
 add_custom_command(OUTPUT "${PTX_FILE}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PTX_DIR}"
     COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17 --gpu-architecture=compute_75
-            --compiler-bindir "${HOST_COMPILER_DIR}" -lineinfo
+            --compiler-bindir "${HOST_COMPILER_DIR}" "$<${PTX_DEBUG}:-lineinfo>"
             "-I${OPTIX_ROOT}/include" "-I${CMAKE_CURRENT_SOURCE_DIR}"
             "${CMAKE_CURRENT_SOURCE_DIR}/pathtracer.cu" -o "${PTX_FILE}"
-    DEPENDS pathtracer.cu shared.h VERBATIM
+    DEPENDS pathtracer.cu shared.h CMakeLists.txt COMMAND_EXPAND_LISTS VERBATIM
     COMMENT "Compiling OptiX PTX for runtime JIT on NVIDIA RTX GPUs")
 add_custom_target(batch3d_optix_ptx ALL DEPENDS "${PTX_FILE}")
-add_dependencies(_optix batch3d_optix_ptx)
-install(TARGETS _optix LIBRARY DESTINATION glw RUNTIME DESTINATION glw)
-install(FILES "${PTX_FILE}" DESTINATION glw/optix)
+add_dependencies(batch3d_optix batch3d_optix_ptx)
+install(TARGETS batch3d_optix RUNTIME DESTINATION optix)
+install(FILES "${PTX_FILE}" DESTINATION optix)
+option(B3D_BUILD_DESKTOP_SMOKE "Build the desktop GPU interop smoke test" OFF)
+if(B3D_BUILD_DESKTOP_SMOKE)
+    enable_testing()
+    add_executable(batch3d_desktop_optix_smoke desktop_smoke.cpp)
+    target_link_libraries(batch3d_desktop_optix_smoke PRIVATE batch3d_optix opengl32)
+    add_test(NAME optix_desktop_interop COMMAND batch3d_desktop_optix_smoke "${PTX_FILE}")
+endif()

@@ -1,11 +1,12 @@
 #!/usr/bin/env python
-"""Validate .pkl/.npz/.npy files against Batch3D display input rules."""
+"""Validate trusted Batch3D pickle and NumPy workspaces for the desktop viewer."""
 
 from __future__ import annotations
 
 import argparse
 import pickle
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,13 +19,16 @@ except Exception:
     trimesh = None  # type: ignore
 
 
-SUPPORTED_EXTENSIONS = {".pkl", ".npz", ".npy"}
+PICKLE_EXTENSIONS = {".pkl", ".pickle", ".cug"}
+SUPPORTED_EXTENSIONS = PICKLE_EXTENSIONS | {".npz", ".npy"}
 ARRAY_TAIL_DIMS = (3, 6, 7)
 MESH_VERTEX_DIMS = (3, 6, 7, 9, 10)
 
 
 def install_numpy_pickle_aliases() -> None:
     """Allow NumPy 2 pickles to load in NumPy 1.x environments when possible."""
+    if np.__version__.split(".", 1)[0] != "1":
+        return
     try:
         import numpy.core as numpy_core
     except Exception:
@@ -60,14 +64,17 @@ class ValidationResult:
         self.warnings.append(Issue("WARNING", key, reason))
 
 
-def unwrap_numpy_dict(value: Any) -> Any:
+def unwrap_numpy_dict(value: Any, seen: dict[int, dict]) -> Any:
     """Restore dictionaries wrapped by np.save/np.savez as scalar arrays."""
     if isinstance(value, np.ndarray) and value.shape == () and value.dtype == object:
         item = value.item()
         if isinstance(item, dict):
-            return {key: unwrap_numpy_dict(child) for key, child in item.items()}
+            value = item
     if isinstance(value, dict):
-        return {key: unwrap_numpy_dict(child) for key, child in value.items()}
+        if id(value) not in seen:
+            seen[id(value)] = {}
+            seen[id(value)].update((key, unwrap_numpy_dict(child, seen)) for key, child in value.items())
+        return seen[id(value)]
     return value
 
 
@@ -75,10 +82,10 @@ def load_batch3d_file(path: Path) -> dict[Any, Any]:
     ext = path.suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise ValueError(
-            f"unsupported file extension {path.suffix!r}; expected .pkl, .npz, or .npy"
+            f"this workspace validator accepts {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
         )
 
-    if ext == ".pkl":
+    if ext in PICKLE_EXTENSIONS:
         install_numpy_pickle_aliases()
         with path.open("rb") as f:
             obj = pickle.load(f)
@@ -87,12 +94,12 @@ def load_batch3d_file(path: Path) -> dict[Any, Any]:
         if isinstance(obj, np.lib.npyio.NpzFile):
             archive = obj
             try:
-                obj = {key: unwrap_numpy_dict(obj[key]) for key in obj.files}
+                obj = {key: unwrap_numpy_dict(archive[key], {}) for key in archive.files}
             finally:
                 # Keep the archive reference while constructing the scene.
                 archive.close()
         else:
-            obj = unwrap_numpy_dict(obj)
+            obj = unwrap_numpy_dict(obj, {})
             if isinstance(obj, np.ndarray):
                 obj = {"numpy file": obj}
 
@@ -119,39 +126,24 @@ def is_trimesh_value(value: Any) -> bool:
     return bool(classes) and isinstance(value, tuple(classes))
 
 
-def validate_numeric_array(
+def float32_geometry(
     key: str,
     arr: np.ndarray,
     result: ValidationResult,
-    *,
     context: str = "ndarray",
-    warn_nonfinite: bool = True,
-) -> bool:
-    if not np.issubdtype(arr.dtype, np.number):
-        try:
-            arr.astype(np.float32)
-        except (TypeError, ValueError):
-            result.add_error(
-                key,
-                f"{context} dtype {arr.dtype} cannot be converted to float32 geometry data",
-            )
-            return False
+) -> np.ndarray | None:
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            values = arr.astype(np.float32, copy=False)
+    except (TypeError, ValueError, OverflowError):
+        result.add_error(key, f"{context} dtype {arr.dtype} cannot be converted to float32 geometry data")
+        return None
+    if arr.dtype.kind not in "biuf":
         result.add_warning(
             key,
-            f"{context} dtype {arr.dtype} is not numeric; Batch3D will cast it to float32",
+            f"{context} dtype {arr.dtype} is cast to float32 for display",
         )
-
-    if warn_nonfinite:
-        try:
-            if not np.isfinite(arr.astype(np.float64, copy=False)).all():
-                result.add_warning(
-                    key,
-                    f"{context} contains NaN or Inf values; Batch3D will replace them with np.nan_to_num",
-                )
-        except (TypeError, ValueError, OverflowError):
-            result.add_error(key, f"{context} contains values that cannot be checked as finite")
-            return False
-    return True
+    return values
 
 
 def validate_array_key_suffixes(
@@ -159,7 +151,7 @@ def validate_array_key_suffixes(
 ) -> None:
     name = key if name is None else name
     if "#" in name:
-        hex_part = name.split("#", 2)[1].split("_", 2)[0]
+        hex_part = name.partition("#")[2].partition("_")[0]
         if len(hex_part) in (6, 8):
             try:
                 int(hex_part, 16)
@@ -175,26 +167,22 @@ def validate_array_key_suffixes(
             )
 
     if "&" in name:
-        size_part = name.split("&", 2)[1]
+        size_part = name.partition("&")[2]
         try:
-            float(size_part)
+            size = float(size_part)
         except ValueError:
-            result.add_warning(
-                key,
-                f"size suffix '&{size_part}' is not a number; Batch3D will use the default size",
-            )
+            size = 0
+        if not np.isfinite(size) or size <= 0:
+            result.add_warning(key, f"size suffix '&{size_part}' must be positive and finite; using the default size")
 
 
 def validate_array(
     key: str, value: Any, result: ValidationResult, *, name: str | None = None
 ) -> None:
-    result.checked_keys += 1
     arr = np.asarray(value)
     shape = arr.shape
 
     name = key if name is None else name
-    validate_array_key_suffixes(key, result, name=name)
-    numeric_ok = validate_numeric_array(key, arr, result)
 
     is_line_shape = len(shape) >= 2 and shape[-2] == 2 and shape[-1] in ARRAY_TAIL_DIMS
     is_bbox_shape = len(shape) >= 2 and shape[-2] == 8 and shape[-1] in ARRAY_TAIL_DIMS
@@ -205,6 +193,17 @@ def validate_array(
     has_bbox = "bbox" in name
     has_line_casefold = "line" in name.lower()
     has_bbox_casefold = "bbox" in name.lower()
+
+    if not is_point_shape and not is_axis_shape:
+        result.ignored_keys += 1
+        if has_line or has_bbox:
+            result.add_warning(key, f"shape {shape} does not describe displayable line or bbox geometry")
+        return
+    result.checked_keys += 1
+    validate_array_key_suffixes(key, result, name=name)
+    values = float32_geometry(key, arr, result)
+    if values is not None and not np.isfinite(values).all():
+        result.add_warning(key, "ndarray contains non-finite float32 values; the viewer applies np.nan_to_num")
 
     if is_line_shape and not has_line:
         if has_line_casefold:
@@ -242,203 +241,116 @@ def validate_array(
             f"key contains 'bbox' but shape {shape} is not (..., 8, 3/6/7); Batch3D will not display it as bounding boxes",
         )
 
-    if not numeric_ok:
-        return
-
-    if is_line_shape and has_line:
-        return
-    if is_bbox_shape and has_bbox:
-        return
-    if is_point_shape:
-        return
-    if is_axis_shape:
-        return
-
-    result.add_error(
-        key,
-        f"ndarray shape {shape} is not supported; expected point cloud (..., N, 3/6/7), line (..., 2, 3/6/7) with lowercase 'line', bbox (..., 8, 3/6/7) with lowercase 'bbox', or transform (..., 4, 4)",
-    )
-
 
 def match_camera_key(key: Any) -> str | None:
-    norm_key = str(key).strip().lower().replace("-", "_").replace(" ", "_")
-    if "intrinsic" in norm_key:
-        return "intrinsic"
-    if "extrinsic" in norm_key:
-        return "extrinsic"
-    if "resolution" in norm_key:
-        return "resolution"
-    if "depth" in norm_key:
-        return "depth"
-    return None
-
-
-def normalize_calibration_matrix(key: str, value: Any, mode: str, result: ValidationResult) -> bool:
-    arr = np.asarray(value)
-    if mode == "resolution":
-        if arr.shape != (2,):
-            result.add_error(key, f"camera resolution must be shape (2,), got {arr.shape}")
-            return False
-        try:
-            res = arr.astype(np.float64)
-        except (TypeError, ValueError):
-            result.add_error(key, "camera resolution cannot be converted to float64")
-            return False
-        if not np.isfinite(res).all():
-            result.add_error(key, "camera resolution contains non-finite values")
-            return False
-        if np.any(res <= 0):
-            result.add_error(key, f"camera resolution must be positive, got {res.tolist()}")
-            return False
-        return True
-
-    expected = (3, 3) if mode == "intrinsic" else (4, 4)
-    if arr.shape != expected:
-        result.add_error(key, f"camera {mode} matrix must be shape {expected}, got {arr.shape}")
-        return False
-
-    try:
-        mat = arr.astype(np.float64)
-    except (TypeError, ValueError):
-        result.add_error(key, f"camera {mode} matrix cannot be converted to float64")
-        return False
-
-    if not np.isfinite(mat).all():
-        result.add_error(key, f"camera {mode} matrix contains non-finite values")
-        return False
-
-    if mode == "intrinsic":
-        if not np.isclose(mat[2, 2], 1.0, atol=1e-6):
-            result.add_error(key, "intrinsic matrix K[2,2] must be 1.0")
-            return False
-        zero_entries = [mat[0, 1], mat[1, 0], mat[2, 0], mat[2, 1]]
-        if not np.allclose(zero_entries, 0.0, atol=1e-8):
-            result.add_error(
-                key,
-                "intrinsic matrix must be [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]",
-            )
-            return False
-        if mat[0, 0] <= 0 or mat[1, 1] <= 0:
-            result.add_error(key, "intrinsic matrix fx and fy must be positive")
-            return False
-        return True
-
-    if not np.allclose(mat[3], np.array([0.0, 0.0, 0.0, 1.0]), atol=1e-6):
-        result.add_error(key, "extrinsic matrix last row must be [0, 0, 0, 1]")
-        return False
-
-    rot = mat[:3, :3]
-    if not np.allclose(rot.T @ rot, np.eye(3), atol=1e-4):
-        result.add_error(key, "extrinsic rotation must be orthonormal")
-        return False
-
-    det = float(np.linalg.det(rot))
-    if not np.isclose(det, 1.0, atol=1e-4):
-        result.add_error(key, f"extrinsic rotation determinant must be 1.0, got {det:.6g}")
-        return False
-    return True
+    label = str(key).lower()
+    for field in ("intrinsic", "extrinsic", "resolution", "depth"):
+        if field in label:
+            return field
+    return "image" if label == "image" else None
 
 
 def validate_camera_dict(key: str, value: dict[Any, Any], result: ValidationResult) -> None:
     result.checked_keys += 1
-    intrinsic = None
-    extrinsic = None
-    resolution = None
-    image = None
+    fields = {mode: data for name, data in value.items() if (mode := match_camera_key(name))}
+    try:
+        intrinsic = np.asarray(fields["intrinsic"], dtype=float)
+        extrinsic = np.asarray(fields.get("extrinsic", np.eye(4)), dtype=float)
+        if (intrinsic.shape != (3, 3) or not np.isfinite(intrinsic).all()
+                or not np.allclose(intrinsic[2], [0, 0, 1])
+                or not np.allclose([intrinsic[0, 1], intrinsic[1, 0]], 0)
+                or min(intrinsic[0, 0], intrinsic[1, 1]) <= 0):
+            result.add_error(key, "intrinsic must be a finite 3×3 calibration matrix with positive fx and fy")
+        if (extrinsic.shape != (4, 4) or not np.isfinite(extrinsic).all()
+                or not np.allclose(extrinsic[3], [0, 0, 0, 1])
+                or not np.allclose(extrinsic[:3, :3].T @ extrinsic[:3, :3], np.eye(3), atol=1e-4)
+                or not np.isclose(np.linalg.det(extrinsic[:3, :3]), 1, atol=1e-4)):
+            result.add_error(key, "extrinsic must be a finite rigid 4×4 world-to-camera matrix")
+        if "resolution" in fields:
+            height, width = map(round, fields["resolution"])
+            if min(height, width) < 1:
+                result.add_error(key, "camera height and width must round to positive pixel counts")
+        depth = float(fields.get("depth", 2))
+        if not np.isfinite(depth) or depth <= 0:
+            result.add_error(key, "camera depth must be finite and positive")
+        if fields.get("image") is not None:
+            pixels = np.asarray(fields["image"])
+            if pixels.ndim < 2 or min(pixels.shape[:2]) == 0:
+                result.add_error(key, "camera image must have nonempty height and width")
+            else:
+                try:
+                    from PIL import Image
+                except ImportError:
+                    result.add_warning(key, "Pillow is required to check camera image dtype and channels")
+                else:
+                    Image.fromarray(pixels).convert("RGBA")
+    except (ValueError, TypeError, IndexError, OverflowError) as exc:
+        result.add_error(key, f"invalid camera data: {exc}")
 
-    for sub_key, sub_value in value.items():
-        mode = match_camera_key(sub_key)
-        if mode == "intrinsic":
-            intrinsic = sub_value
-        elif mode == "extrinsic":
-            extrinsic = sub_value
-        elif mode == "resolution":
-            resolution = sub_value
-        elif str(sub_key).lower() == "image":
-            image = sub_value
-        elif mode == "depth":
-            if not isinstance(sub_value, (int, float)):
-                result.add_warning(
-                    key,
-                    f"camera depth field {sub_key!r} is not a Python int/float; Batch3D will use default depth 2.0",
-                )
 
-    if intrinsic is None:
-        result.add_error(key, "camera dict is missing required intrinsic/intrinsics matrix")
-    else:
-        normalize_calibration_matrix(key, intrinsic, "intrinsic", result)
-
-    if extrinsic is not None:
-        normalize_calibration_matrix(key, extrinsic, "extrinsic", result)
-
-    if resolution is not None:
-        normalize_calibration_matrix(key, resolution, "resolution", result)
-
-    if image is not None:
-        image_arr = np.asarray(image)
-        if not (image_arr.ndim == 3 and image_arr.shape[-1] == 3):
-            result.add_error(key, f"camera image must be shape (H, W, 3), got {image_arr.shape}")
-        elif not np.issubdtype(image_arr.dtype, np.number):
-            result.add_error(key, f"camera image dtype {image_arr.dtype} must be numeric")
+def validate_material(key: str, material: Any, result: ValidationResult) -> None:
+    if material is None:
+        return
+    if not isinstance(material, Mapping):
+        result.add_error(key, "rt_material must be a mapping or None")
+        return
+    for field, value in material.items():
+        low, high = 0.0, 1.0
+        if field in ("base_color", "emission_color"):
+            channels = np.asarray(value, dtype=object)
+            if channels.shape != (3,):
+                result.add_error(key, f"rt_material.{field} requires three sRGB channels")
+                continue
         else:
-            if image_arr.dtype != np.uint8:
-                result.add_warning(
-                    key,
-                    f"camera image dtype is {image_arr.dtype}; np.uint8 RGB is recommended",
-                )
-            if not np.isfinite(image_arr.astype(np.float64, copy=False)).all():
-                result.add_error(key, "camera image contains non-finite values")
+            channels = [value]
+            if field == "ior":
+                low, high = 1.0, 3.0
+            elif field == "emission_strength":
+                high = float(np.finfo(np.float32).max)
+            elif field not in ("transmission", "metallic", "roughness", "glossiness"):
+                result.add_error(key, f"unknown rt_material field {field!r}")
+                continue
+        for channel in channels:
+            try:
+                if isinstance(channel, (bool, np.bool_, str, bytes)) or not np.isscalar(channel):
+                    raise TypeError
+                number = float(channel)
+                if not low <= number <= high:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                result.add_error(key, f"rt_material.{field} requires finite numeric values in [{low:g}, {high:g}]")
+                break
 
 
 def validate_mesh_dict(key: str, value: dict[Any, Any], result: ValidationResult) -> None:
     result.checked_keys += 1
-    if "vertex" not in value:
-        result.add_error(key, "mesh dict is missing required key 'vertex'")
-    if "face" not in value:
-        result.add_error(key, "mesh dict is missing required key 'face'")
-    if "vertex" not in value or "face" not in value:
+    validate_material(key, value.get("rt_material"), result)
+    try:
+        vertices = np.asarray(value["vertex"])
+        faces = np.asarray(value["face"])
+    except (TypeError, ValueError) as exc:
+        result.add_error(key, f"mesh vertex and face must be rectangular arrays: {exc}")
         return
-
-    vertex = value["vertex"]
-    face = value["face"]
-
-    if not hasattr(vertex, "shape"):
-        result.add_error(key, "mesh vertex must be a numpy array")
-        vertex_arr = None
-    else:
-        vertex_arr = np.asarray(vertex)
-        if vertex_arr.ndim != 2 or vertex_arr.shape[-1] not in MESH_VERTEX_DIMS:
-            result.add_error(
-                key,
-                f"mesh vertex shape must be (N, 3), (N, 6), (N, 7), (N, 9), or (N, 10), got {vertex_arr.shape}",
-            )
-        validate_numeric_array(key, vertex_arr, result, context="mesh vertex")
-
-    if not hasattr(face, "shape"):
-        result.add_error(key, "mesh face must be a numpy array")
+    if vertices.ndim < 2 or vertices.shape[-1] not in MESH_VERTEX_DIMS:
+        result.add_error(key, f"mesh vertex requires shape (..., N, 3/6/7/9/10), got {vertices.shape}")
         return
-
-    face_arr = np.asarray(face)
-    if face_arr.ndim != 2 or face_arr.shape[-1] != 3:
-        result.add_error(key, f"mesh face shape must be (M, 3), got {face_arr.shape}")
-        return
-
-    if not np.issubdtype(face_arr.dtype, np.integer):
-        result.add_error(key, f"mesh face dtype must be integer, got {face_arr.dtype}")
-        return
-
-    if face_arr.size:
-        if np.any(face_arr < 0):
-            result.add_error(key, "mesh face indices must be non-negative")
-        if vertex_arr is not None and vertex_arr.ndim >= 1:
-            vertex_count = int(vertex_arr.shape[0])
-            if vertex_count == 0:
-                result.add_error(key, "mesh vertex array is empty but faces are present")
-            elif np.any(face_arr >= vertex_count):
-                result.add_error(
-                    key,
-                    f"mesh face indices must be less than vertex count {vertex_count}",
-                )
+    width = vertices.shape[-1]
+    values = float32_geometry(key, vertices, result, "mesh vertex")
+    if values is not None:
+        if not np.isfinite(values[..., :3]).all():
+            result.add_error(key, "mesh XYZ requires finite float32 values")
+        has_normals = width in (9, 10)
+        if has_normals and not np.isfinite(values[..., -3:]).all():
+            result.add_error(key, "mesh normals require finite float32 values")
+        if width > 3 and not np.isfinite(values[..., 3:width - 3 if has_normals else width]).all():
+            result.add_warning(key, "mesh vertex colors contain non-finite float32 values")
+    # Batch3D expands shared faces and rebases local per-batch faces. Meshes
+    # that cannot be sliced independently can still use the flattened XYZ array.
+    vertex_count = vertices.size // width
+    if not np.issubdtype(faces.dtype, np.integer) or faces.size % 3:
+        result.add_error(key, "mesh face requires integer triangle indices in groups of three")
+    elif faces.size and (faces.min() < 0 or faces.max() >= vertex_count):
+        result.add_error(key, f"mesh face indices must be in [0, {vertex_count})")
 
 
 def validate_trimesh_value(key: str, value: Any, result: ValidationResult) -> None:
@@ -453,10 +365,14 @@ def validate_trimesh_value(key: str, value: Any, result: ValidationResult) -> No
 
     if isinstance(scene_cls, type) and isinstance(value, scene_cls):
         if not getattr(value, "geometry", None):
-            result.add_error(key, "trimesh.Scene contains no geometry")
+            result.add_warning(key, "trimesh.Scene contains no geometry")
+        for name, geometry in value.geometry.items():
+            member = str(name).replace("~", "~0").replace("/", "~1")
+            validate_trimesh_value(f"{key}/{member}", geometry, result)
         return
 
     if isinstance(mesh_cls, type) and isinstance(value, mesh_cls):
+        validate_material(key, value.metadata.get("b3d_rt_material"), result)
         vertices = np.asarray(value.vertices)
         faces = np.asarray(value.faces)
         if vertices.ndim != 2 or vertices.shape[-1] != 3:
@@ -502,13 +418,15 @@ def validate_object(data: dict[Any, Any]) -> ValidationResult:
                     walk(value, path, ancestors | {id(value)})
             elif is_trimesh_value(value):
                 validate_trimesh_value(key, value, result)
-            elif hasattr(value, "shape"):
+            elif isinstance(value, np.ndarray):
                 # Display rules come from the leaf name, not its parent groups.
                 validate_array(key, value, result, name=name)
             else:
                 result.ignored_keys += 1
 
     walk(data, (), {id(data)})
+    if result.checked_keys == 0:
+        result.add_warning(None, "workspace has no recognized displayable geometry")
     return result
 
 
@@ -534,9 +452,9 @@ def print_report(path: Path, result: ValidationResult) -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Validate a Batch3D-compatible .pkl, .npz, or .npy input file."
+        description=__doc__
     )
-    parser.add_argument("input", type=Path, help="Path to a .pkl, .npz, or .npy file")
+    parser.add_argument("input", type=Path, help="Path to a trusted .pkl, .pickle, .cug, .npz, or .npy file")
     return parser.parse_args(argv)
 
 
@@ -552,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     result = validate_object(data)
+    if path.suffix.lower() in {".pickle", ".cug"}:
+        result.add_warning(None, "the data service can read this pickle alias; use .pkl for the desktop file list")
     print_report(path, result)
     return 1 if result.errors else 0
 

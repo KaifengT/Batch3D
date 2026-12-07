@@ -1,0 +1,5 @@
+numpy==2.2.6
+scipy==1.15.3
+pillow==11.3.0
+trimesh==4.7.1
+paramiko==4.0.0

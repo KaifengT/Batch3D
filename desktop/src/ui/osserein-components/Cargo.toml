@@ -1,0 +1,15 @@
+[package]
+name = "osserein-components"
+description = "Osserein UI component layer: buttons, inputs, cards, dialog, sidebar and more over GPUI Kit."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/osserein-components"
+readme = "README.md"
+keywords = ["gpui", "design-system", "widgets", "desktop", "ui"]
+categories = ["gui"]
+
+[dependencies]
+gpui-kit = { workspace = true }
+osserein-core = { workspace = true }

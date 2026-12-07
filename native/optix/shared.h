@@ -7,10 +7,11 @@
 struct Texture { const uchar4* pixels; int width, height; };
 struct Material {
     float4 base_color;
-    float metallic, roughness, transmission, ior, cutoff;
+    float metallic, roughness, glossiness, transmission, ior, cutoff;
     int alpha_mode; // 0 opaque, 1 mask, 2 coverage/blend
     float3 emission; // emission_color * emission_strength, linear radiance
     int double_sided; // emission only; closed dielectric interfaces remain traceable
+    int ignore_vertex_rgb; // use material RGB, with source vertex and texture alpha
     Texture base_texture, mr_texture, emission_texture;
 };
 struct HitData {

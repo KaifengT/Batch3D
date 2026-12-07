@@ -1,0 +1,14 @@
+[package]
+name = "batch3d-renderer"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+batch3d-optix = { path = "../optix" }
+glam = "0.30"
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+cc = "1"
+gl_generator = "0.14"

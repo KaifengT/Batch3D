@@ -43,7 +43,7 @@ static __forceinline__ __device__ float4 texture(Texture t,float2 uv,bool decode
         (a.z*(1-fx)+b.z*fx)*(1-fy)+(c.z*(1-fx)+d.z*fx)*fy,
         (a.w*(1-fx)+b.w*fx)*(1-fy)+(c.w*(1-fx)+d.w*fx)*fy);
 }
-struct Surface { float3 position, normal, geometric, base, emission; float alpha, roughness, metallic, transmission, ior; unsigned int emitter_index; bool entering; };
+struct Surface { float3 position, normal, geometric, base, emission; float alpha, roughness, glossiness, metallic, transmission, ior; unsigned int emitter_index; bool entering; };
 struct Payload { unsigned int seed; int hit, shadow; Surface surface; float3 visibility; };
 static __forceinline__ __device__ Payload* payload(){
     unsigned long long address=(static_cast<unsigned long long>(optixGetPayload_1())<<32)|optixGetPayload_0();
@@ -63,8 +63,16 @@ static __forceinline__ __device__ float4 baseAtTriangle(const HitData& data,uint
     if(data.uv){uv.x=data.uv[ids.x].x*u+data.uv[ids.y].x*v+data.uv[ids.z].x*w;uv.y=data.uv[ids.x].y*u+data.uv[ids.y].y*v+data.uv[ids.z].y*w;}
     float4 c=data.material.base_color;
     if(data.colors){float4 a=data.colors[ids.x],b=data.colors[ids.y],d=data.colors[ids.z];
-        c.x*=a.x*u+b.x*v+d.x*w;c.y*=a.y*u+b.y*v+d.y*w;c.z*=a.z*u+b.z*v+d.z*w;c.w*=a.w*u+b.w*v+d.w*w;}
-    if(data.uv&&data.material.base_texture.pixels){float4 t=texture(data.material.base_texture,uv,true);c.x*=t.x;c.y*=t.y;c.z*=t.z;c.w*=t.w;}
+        if(!data.material.ignore_vertex_rgb){
+            c.x*=a.x*u+b.x*v+d.x*w; c.y*=a.y*u+b.y*v+d.y*w; c.z*=a.z*u+b.z*v+d.z*w;
+        }
+        c.w*=a.w*u+b.w*v+d.w*w;
+    }
+    if(data.uv&&data.material.base_texture.pixels){
+        float4 t=texture(data.material.base_texture,uv,true);
+        if(!data.material.ignore_vertex_rgb){c.x*=t.x; c.y*=t.y; c.z*=t.z;}
+        c.w*=t.w;
+    }
     return c;
 }
 static __forceinline__ __device__ float4 baseAt(const HitData& data,float2& uv){
@@ -101,6 +109,7 @@ extern "C" __global__ void __closesthit__surface(){
     s.geometric=geometric;s.normal=n;s.position=optixGetWorldRayOrigin()+d*optixGetRayTmax();
     float2 uv;float4 base=baseAt(data,uv);float4 mr=texture(data.material.mr_texture,uv,false);
     s.base=xyz(base);s.alpha=base.w;s.roughness=fmaxf(.001f,data.material.roughness*mr.y);
+    s.glossiness=data.material.glossiness;
     s.metallic=clamp1(data.material.metallic*mr.z);s.transmission=clamp1(data.material.transmission);
     s.ior=fmaxf(1.f,data.material.ior);
     s.emission=(s.entering||data.material.double_sided)?emissionAt(data,uv):v3(0);
@@ -131,22 +140,28 @@ static __forceinline__ __device__ float dielectricFresnel(float cosine,float eta
 static __forceinline__ __device__ float3 opaqueBrdf(const Surface& s,float3 v,float3 l){
     float nv=fmaxf(0,dot3(s.normal,v)),nl=fmaxf(0,dot3(s.normal,l));if(nv<=0||nl<=0)return v3(0);
     float3 h=normalize3(v+l);float nh=fmaxf(0,dot3(s.normal,h)),vh=fmaxf(0,dot3(v,h)),a=s.roughness*s.roughness;
-    float3 f=fresnelSchlick(mix3(v3(.04f),s.base,s.metallic),vh);
-    float3 spec=f*(ggxD(nh,a)*smithG1(nv,a)*smithG1(nl,a)/(4*nv*nl+1.e-8f));
+    float3 dielectric=fresnelSchlick(v3(.04f),vh);
+    float3 metal=fresnelSchlick(s.base,vh);
+    float3 f=mix3(dielectric,metal,s.metallic);
+    float3 spec=mix3(dielectric*s.glossiness,metal,s.metallic)
+        *(ggxD(nh,a)*smithG1(nv,a)*smithG1(nl,a)/(4*nv*nl+1.e-8f));
     return spec+(v3(1)-f)*s.base*((1-s.metallic)/PI);
 }
 static __forceinline__ __device__ float3 offsetRay(const Surface& s,float3 direction){
     float scale=fmaxf(1.e-5f,2.e-6f*max3(make_float3(fabsf(s.position.x),fabsf(s.position.y),fabsf(s.position.z))));
     return s.position+s.geometric*(dot3(s.geometric,direction)>0?scale:-scale);
 }
+static __forceinline__ __device__ float opaqueSpecularChance(const Surface& s){
+    return s.metallic+.5f*(1-s.metallic)*s.glossiness;
+}
 static __forceinline__ __device__ float opaquePdf(const Surface& s,float3 v,float3 l){
     float nl=dot3(s.normal,l);if(nl<=0||dot3(s.normal,v)<=0)return 0;
     float3 h=normalize3(v+l);float nh=fmaxf(0,dot3(s.normal,h)),vh=fmaxf(1.e-8f,dot3(v,h));
-    float specChance=.5f+.5f*s.metallic;
+    float specChance=opaqueSpecularChance(s);
     return specChance*ggxD(nh,s.roughness*s.roughness)*nh/(4*vh)+(1-specChance)*nl/PI;
 }
 static __forceinline__ __device__ float3 sampleOpaque(const Surface& s,float3 v,unsigned int& seed){
-    if(randf(seed)<.5f+.5f*s.metallic)return reflect3(-v,sampleGGX(s.normal,s.roughness,seed));
+    if(randf(seed)<opaqueSpecularChance(s))return reflect3(-v,sampleGGX(s.normal,s.roughness,seed));
     return cosineHemisphere(s.normal,seed);
 }
 static __forceinline__ __device__ float3 reflectedBrdf(const Surface& s,float3 v,float3 l){
